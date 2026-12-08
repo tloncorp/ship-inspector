@@ -5,7 +5,8 @@ dashboard covers, laid out like Finder: a sidebar of places, columns you drill
 through, and an inspector pane for the selected item. Requests are bounded, so
 opening a large piece of state does not stall the ship. A panel under the
 columns shows what [docs.urbit.org](https://docs.urbit.org) says about the part
-of the system you have selected.
+of the system you have selected, and an assistant panel answers questions about
+it with a language model of your choosing.
 
 ![Columns, inspector and documentation on a peer's Ames state](screenshots/peer.png)
 
@@ -50,8 +51,8 @@ preview you can copy.
 
 Keys: arrows move through rows and columns, ⌘R reloads (⇧⌘R also refetches the
 type), ⌘F filters the last column, ⌘[ and ⌘] go back and forward, ⌘I toggles
-the inspector, ⌘D toggles the documentation, ⌘↩ runs a query. On Linux and
-Windows ⌘ is Ctrl.
+the inspector, ⌘D toggles the documentation, ⌘L toggles the assistant, ⌘,
+opens its settings, ⌘↩ runs a query. On Linux and Windows ⌘ is Ctrl.
 
 ## Documentation panel
 
@@ -82,6 +83,96 @@ starts with it closed. Text in the panel cannot be selected.
 
 *The live event log of `%contacts`, with the inspector hidden. The panel shows
 the arm that handled the selected event.*
+
+## Assistant
+
+The speech-bubble button in the toolbar, or ⌘L, opens a panel on the right
+where you can ask about the ship in plain language. A model reached through
+[OpenRouter](https://openrouter.ai) answers. The sliders button in the panel's
+header, or ⌘, opens the settings: your OpenRouter key, and the model, picked
+from OpenRouter's list or typed in. With no key saved, `$OPENROUTER_API_KEY` is
+used. The model is `anthropic/claude-fable-5.2` until you choose another.
+
+![The assistant answering a question about a peer](screenshots/assistant.png)
+
+*A question about the selected peer, with the inspector hidden. The model read
+another peer's `qos` before answering: what it read is listed above the answer,
+and what the answer cost under it.*
+
+Return sends a question and ⇧Return starts a new line. The button in the
+question field stops an answer part-way by hanging up on the model. Under each
+answer, *Copy* copies it as Markdown, and the figure beside it is what
+OpenRouter charged. *New chat* in the header starts over. A conversation is not
+saved anywhere, and ends when you disconnect.
+
+### What a question carries
+
+Each question is sent with the selection: where it is, the rows of its column
+and of the column under it (60 at most), and what the inspector shows for it,
+with the value cut at 3,000 characters. If the documentation panel has loaded a
+section for the selection, the first 2,500 characters of that go too. The line
+under the question field names what the next question will carry, and each
+question in the conversation is marked with what it was sent with. A follow-up
+about an unchanged selection does not send it again.
+
+### Reading the ship
+
+The model is given one tool, `look`. It takes a path, which is a place and then
+row names, and returns what the columns and the inspector would show there. The
+model can use it up to eight times for one answer, and each place it read is
+listed in the answer. It is given nothing else: it
+cannot poke, run a query, kill a thread, clear a cache entry or listen to an
+event log, and it does not write the Hoon that is sent to the ship. Lookups are
+the same bounded requests the window makes. They go over a login of their own,
+so they neither move your selection nor wait behind what the window is loading,
+and they read the ship afresh. A model that cannot use tools answers from the
+selection alone, and the panel says so.
+
+What the model looked up for one question stays in the conversation for the
+next. Once a later question is asked it is cut to its first 300 characters, so
+that a long conversation does not grow, and cost more, with every lookup ever
+made. Changing the model keeps the questions and answers and drops the lookups.
+
+### What leaves your computer
+
+Nothing, until you ask something. Then the question, the selection, the
+documentation excerpt and whatever the model looks up go to OpenRouter, and on
+to whoever serves the model. Opening the settings fetches OpenRouter's public
+list of models; no key is sent for that.
+
+A short list of secrets is taken out of what is sent:
+
+- the value of any field named like a key or credential: `symmetric-key`,
+  `private-key`, `secret`, `password`, `token`, `session-id` and names that end
+  in one of those, such as `api-token`;
+- the `cookie` and `authorization` headers of HTTP requests, and Eyre's login
+  cookie wherever it appears;
+- the session tokens in Eyre's state, which are cut to their first two groups.
+
+That list covers the secrets the inspector is known to show. It does not
+recognise something private that an app keeps in its state under another name,
+and it does not touch the content of messages. Anything else you select, or
+that the model reads, is sent as it appears.
+
+Part of what the model reads was written by other ships, and could be written
+to mislead it. The model can only read, so the worst such text can do is waste
+lookups or skew an answer. A link in an answer opens in a browser only if it
+leads to docs.urbit.org; any other is shown as text, with its address.
+
+### Settings file
+
+The key and model are kept in `settings.json`, readable only by you, in
+`~/.config/ship-inspector/` (`$XDG_CONFIG_HOME` if set), in
+`~/Library/Application Support/ship-inspector/` on macOS, or in
+`%APPDATA%\ship-inspector\` on Windows:
+
+```json
+{ "openrouter_key": "sk-or-…", "model": "anthropic/claude-fable-5.2" }
+```
+
+A `base_url` there points the assistant at another service that speaks the same
+chat-completions protocol, with streaming and tools, in place of
+`https://openrouter.ai/api/v1`. The key is then sent to that service.
 
 ## Why it does not lock up the ship
 
@@ -140,6 +231,7 @@ Costs that remain:
 
 ```bash
 ship-inspector --dump --select 'Desks|base|hit'
+ship-inspector --dump --select 'Peers|~zod|qos' --ask 'Is this peer reachable?'
 ship-inspector --screenshot out.png --select 'Apps|chat|State' --theme dark
 ```
 
@@ -147,7 +239,13 @@ ship-inspector --screenshot out.png --select 'Apps|chat|State' --theme dark
 request and the documentation sections the selection maps to. `--screenshot`
 renders the window once it has loaded and exits; under `xvfb-run` it needs no
 display. `--click X,Y` clicks a point of the window before the picture is
-taken.
+taken, and `--type TEXT` types into the field with the cursor and presses
+Return.
+
+`--ask` puts a question about the selection to the assistant. With `--dump`
+the answer is printed, with what was looked up and what it cost; otherwise the
+window opens the panel and asks. Given more than once, it asks follow-ups in
+order. A picture waits for the answer unless `--impatient` is given.
 
 ## Source
 
@@ -160,4 +258,6 @@ taken.
 | `verb.rs` | The types of verb events |
 | `model.rs` | The tree of nodes, paging, history, the worker thread, where the docs cover each node |
 | `docs.rs` | Fetching and reading pages of docs.urbit.org |
-| `ui.rs`, `icons.rs` | The window |
+| `chat.rs` | The assistant: the conversation, the OpenRouter client, the `look` tool, what is withheld |
+| `settings.rs` | The settings file |
+| `ui.rs`, `ui/assist.rs`, `icons.rs` | The window; the assistant's panel and settings |
