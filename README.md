@@ -90,8 +90,10 @@ The speech-bubble button in the toolbar, or ⌘L, opens a panel on the right
 where you can ask about the ship in plain language. A model reached through
 [OpenRouter](https://openrouter.ai) answers. The sliders button in the panel's
 header, or ⌘, opens the settings: your OpenRouter key, and the model, picked
-from OpenRouter's list or typed in. With no key saved, `$OPENROUTER_API_KEY` is
-used. The model is `anthropic/claude-fable-5.2` until you choose another.
+from OpenRouter's list or typed in. The key can be pasted as it sits in a shell
+profile, quotes and `export OPENROUTER_API_KEY=` included: the key is picked
+out of it. With no key saved, `$OPENROUTER_API_KEY` is used. The model is
+`anthropic/claude-fable-5.2` until you choose another.
 
 ![The assistant answering a question about a peer](screenshots/assistant.png)
 

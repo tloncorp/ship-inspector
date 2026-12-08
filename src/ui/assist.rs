@@ -6,7 +6,7 @@ use eframe::egui::{KeyboardShortcut, Layout, Modifiers};
 
 use super::*;
 use crate::chat::{self, Assistant, Conversation, Event, Offer};
-use crate::settings::{Settings, DEFAULT_MODEL};
+use crate::settings::{key_in, Settings, DEFAULT_MODEL};
 
 /// How much of the documentation for the selection goes with a question, in
 /// characters.
@@ -746,6 +746,7 @@ impl App {
         let Chat {
             dialog: Some(dialog),
             offers,
+            settings,
             ..
         } = &mut self.chat
         else {
@@ -797,7 +798,14 @@ impl App {
                         .desired_width(f32::INFINITY)
                         .margin(Margin::symmetric(8, 6)),
                 );
-                if dialog.key.trim().is_empty() && Settings::environment_key().is_some() {
+                let key = key_in(&dialog.key);
+                if settings.misshapen(&key) {
+                    note(
+                        ui,
+                        "This is not an OpenRouter key. They begin with sk-or-.",
+                        pal.danger,
+                    );
+                } else if key.is_empty() && Settings::environment_key().is_some() {
                     note(
                         ui,
                         "None is saved, so the key in $OPENROUTER_API_KEY is used.",
@@ -968,7 +976,7 @@ impl App {
             self.chat.stop();
             self.chat.talk.hand_over();
         }
-        self.chat.settings.key = dialog.key.trim().to_string();
+        self.chat.settings.key = key_in(&dialog.key);
         self.chat.settings.model = model;
         if let Err(err) = self.chat.settings.save() {
             let text = format!("The settings could not be saved: {err}");

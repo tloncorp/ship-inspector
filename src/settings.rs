@@ -7,6 +7,24 @@ use serde_json::{json, Value};
 pub const OPENROUTER: &str = "https://openrouter.ai/api/v1";
 pub const DEFAULT_MODEL: &str = "anthropic/claude-fable-5.2";
 const KEY_VARIABLE: &str = "OPENROUTER_API_KEY";
+/// How every OpenRouter key begins.
+pub const KEY_START: &str = "sk-or-";
+
+/// The key in what was pasted or typed. Keys are copied out of shell profiles
+/// as often as from the page that issues them, so one arrives as a whole
+/// `export OPENROUTER_API_KEY="sk-or-…"` line or in quotes as readily as
+/// bare. Text with no OpenRouter key in it is kept as it is: another service
+/// (`base_url`) has keys of its own.
+pub fn key_in(text: &str) -> String {
+    let text = text.trim();
+    match text.find(KEY_START) {
+        Some(at) => text[at..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .collect(),
+        None => text.to_string(),
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -62,7 +80,7 @@ impl Settings {
                 .map(str::to_string)
         };
         Settings {
-            key: field("openrouter_key").unwrap_or_default(),
+            key: key_in(&field("openrouter_key").unwrap_or_default()),
             model: field("model").unwrap_or_else(|| DEFAULT_MODEL.to_string()),
             base: field("base_url"),
         }
@@ -112,12 +130,19 @@ impl Settings {
     pub fn environment_key() -> Option<String> {
         std::env::var(KEY_VARIABLE)
             .ok()
-            .map(|key| key.trim().to_string())
+            .map(|key| key_in(&key))
             .filter(|key| !key.is_empty())
     }
 
     pub fn base(&self) -> &str {
         self.base.as_deref().unwrap_or(OPENROUTER)
+    }
+
+    /// Whether `key` is one OpenRouter would turn away unread: it answers a
+    /// key of the wrong shape with "Missing Authentication header", which
+    /// says nothing of what is wrong.
+    pub fn misshapen(&self, key: &str) -> bool {
+        self.base.is_none() && !key.is_empty() && !key.starts_with(KEY_START)
     }
 
     /// The path as shown to the user, with their home folder shortened.
@@ -156,5 +181,31 @@ mod tests {
         assert_eq!(partial.key, "sk-or-x");
         assert_eq!(partial.model, DEFAULT_MODEL);
         assert_eq!(partial.base(), OPENROUTER);
+    }
+
+    #[test]
+    fn a_key_is_found_in_what_was_pasted() {
+        let key = "sk-or-v1-0a1b2c";
+        for pasted in [
+            "sk-or-v1-0a1b2c",
+            "  sk-or-v1-0a1b2c\n",
+            "\"sk-or-v1-0a1b2c\"",
+            "OPENROUTER_API_KEY=sk-or-v1-0a1b2c",
+            "export OPENROUTER_API_KEY='sk-or-v1-0a1b2c' # mine",
+            "Bearer sk-or-v1-0a1b2c",
+        ] {
+            assert_eq!(key_in(pasted), key, "{pasted}");
+        }
+        assert_eq!(key_in(" sk-test "), "sk-test");
+        assert_eq!(key_in(""), "");
+
+        let settings = Settings::default();
+        assert!(!settings.misshapen(key) && !settings.misshapen(""));
+        assert!(settings.misshapen("hello"));
+        let elsewhere = Settings {
+            base: Some("http://localhost:1/v1".into()),
+            ..Settings::default()
+        };
+        assert!(!elsewhere.misshapen("sk-test"));
     }
 }
