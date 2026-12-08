@@ -1,0 +1,2866 @@
+//! What the window shows, independent of how it is drawn.
+//!
+//! Everything on the ship is a tree of nodes, loaded one column at a time. A
+//! single worker thread talks to the ship, so at most one request is ever in
+//! flight; requests for columns the user has left are dropped before they are
+//! sent.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value as Json};
+
+use crate::aura;
+use crate::docs::Topic;
+use crate::noun::Noun;
+use crate::probe::{self, Count, FieldAsk, Op, Step};
+use crate::ship::{Cost, Ship, HOST};
+use crate::verb;
+use crate::wine::{byte_size, compare, Axis, Cape, Field, Kind, Seen, Wine, P};
+
+pub type NodeId = usize;
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// Rows fetched per request for lists, maps and sets.
+const PAGE: u32 = 120;
+// Cell budgets for the previews that come back with each row.
+const ROOT_BUDGET: u32 = 64;
+const FIELD_BUDGET: u32 = 24;
+const ITEM_BUDGET: u32 = 24;
+const KEY_BUDGET: u32 = 12;
+const VALUE_BUDGET: u32 = 20;
+const BLOB_PAGE: u32 = 8_192;
+const MAX_EVENTS: usize = 2_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Icon {
+    Apps,
+    Threads,
+    Network,
+    Clock,
+    Disk,
+    Globe,
+    App,
+    AppOff,
+    Folder,
+    List,
+    Map,
+    Set,
+    Doc,
+    Text,
+    Link,
+    Pulse,
+    Event,
+    Query,
+}
+
+/// Which special behaviour applies to the values under a root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Family {
+    Plain,
+    Threads,
+    Peers,
+    Chums,
+    Desks,
+    Yaki(String),
+    Cache,
+    /// A fact that arrived over a subscription; there is nothing to fetch again.
+    Event,
+}
+
+#[derive(Debug)]
+pub struct RootSpec {
+    pub host: String,
+    pub expr: String,
+    pub family: Family,
+    /// What to ask instead when the ship cannot evaluate `expr`.
+    pub fallback: Option<Arc<RootSpec>>,
+}
+
+#[derive(Debug)]
+pub struct RootInfo {
+    pub spec: Arc<RootSpec>,
+    pub cape: Arc<Cape>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    KillThread(String),
+    ClearCache(String),
+}
+
+impl Action {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Action::KillThread(_) => "Kill Thread",
+            Action::ClearCache(_) => "Clear Cache Entry",
+        }
+    }
+}
+
+/// Bytes of a large atom, fetched a page at a time.
+#[derive(Clone, Debug, Default)]
+pub struct Blob {
+    pub bytes: Vec<u8>,
+    pub loading: bool,
+}
+
+#[derive(Debug)]
+pub struct ValueNode {
+    pub root: Arc<RootInfo>,
+    /// From the root's value to this one.
+    pub steps: Vec<Step>,
+    /// The type at this position, before looking at the value.
+    pub wine: Arc<Wine>,
+    pub seen: Seen,
+    pub kind: Kind,
+    pub count: Option<u64>,
+    pub face: Option<String>,
+    pub key: Option<(Arc<Wine>, P)>,
+    /// Context handed down from an ancestor, such as the desk a commit is on.
+    pub tag: Option<Arc<str>>,
+    /// Levels below the root.
+    pub depth: usize,
+    /// Another scry this value stands for, such as a peer's state.
+    pub link: Option<Arc<RootSpec>>,
+    pub linked: Option<Box<ValueNode>>,
+    pub action: Option<Action>,
+    pub blob: Option<Blob>,
+}
+
+impl ValueNode {
+    fn new(
+        root: Arc<RootInfo>,
+        steps: Vec<Step>,
+        wine: Arc<Wine>,
+        p: P,
+        count: Option<u64>,
+    ) -> Self {
+        let seen = root.cape.see(&wine, &p);
+        let kind = root.cape.kind(&seen);
+        let count = match kind {
+            Kind::List | Kind::Map | Kind::Set => count.or_else(|| root.cape.known_count(&seen)),
+            _ => None,
+        };
+        ValueNode {
+            root,
+            steps,
+            wine,
+            seen,
+            kind,
+            count,
+            face: None,
+            key: None,
+            tag: None,
+            depth: 0,
+            link: None,
+            linked: None,
+            action: None,
+            blob: None,
+        }
+    }
+
+    /// The value whose contents the next column shows.
+    pub fn body(&self) -> &ValueNode {
+        self.linked.as_deref().unwrap_or(self)
+    }
+
+    /// Steps to the value after units have been stepped through.
+    fn base(&self) -> Vec<Step> {
+        let mut steps = self.steps.clone();
+        if !self.seen.axis.is_root() {
+            steps.push(Step::Ax(self.seen.axis.clone()));
+        }
+        steps
+    }
+
+    fn has_contents(&self) -> bool {
+        self.kind.is_container() && !self.seen.value.is_null()
+    }
+
+    fn expandable(&self) -> bool {
+        self.link.is_some() || self.has_contents()
+    }
+
+    pub fn cape(&self) -> &Cape {
+        &self.root.cape
+    }
+
+    pub fn render(&self, limit: usize) -> String {
+        self.cape().render(&self.seen.wine, &self.seen.value, limit)
+    }
+
+    fn summary(&self) -> String {
+        match (self.kind, self.count) {
+            (Kind::List | Kind::Set, Some(n)) => plural(n, "item"),
+            (Kind::Map, Some(n)) => plural(n, "entry"),
+            _ => self.render(96),
+        }
+    }
+}
+
+pub fn plural(n: u64, noun: &str) -> String {
+    let many = match noun {
+        "entry" => "entries".to_string(),
+        other => format!("{other}s"),
+    };
+    format!("{} {}", grouped(n), if n == 1 { noun } else { &many })
+}
+
+/// A number with thousands separators, as Finder writes counts.
+pub fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i != 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[derive(Debug)]
+pub enum More {
+    List(u64),
+    Tree(Axis),
+}
+
+#[derive(Debug)]
+pub enum Kids {
+    Leaf,
+    Unloaded,
+    Loading,
+    Loaded {
+        ids: Vec<NodeId>,
+        total: Option<u64>,
+        more: Option<More>,
+        loading_more: bool,
+    },
+    Failed(String),
+}
+
+#[derive(Debug)]
+pub enum What {
+    Apps,
+    App {
+        desk: String,
+        running: bool,
+    },
+    Root(Arc<RootSpec>),
+    Value(Box<ValueNode>),
+    Events {
+        app: String,
+        live: Option<Arc<AtomicBool>>,
+        note: Option<String>,
+        /// Which log is being followed, known once its first event arrives.
+        feed: Option<Arc<RootInfo>>,
+        seen: u64,
+    },
+    Gone,
+}
+
+#[derive(Debug)]
+pub struct Node {
+    pub parent: Option<NodeId>,
+    gen: u32,
+    pub name: String,
+    pub detail: String,
+    pub icon: Icon,
+    pub what: What,
+    pub kids: Kids,
+}
+
+impl Node {
+    /// The name without the padding that lines numbered rows up in a column.
+    pub fn title(&self) -> &str {
+        self.name.trim_start()
+    }
+}
+
+pub enum Conn {
+    Offline(Option<String>),
+    Connecting,
+    Online { name: String, base: String },
+}
+
+/// What the inspector pane says about a node.
+#[derive(Default)]
+pub struct Info {
+    pub title: String,
+    pub subtitle: String,
+    pub icon: Option<Icon>,
+    pub rows: Vec<(String, String)>,
+    pub preview: Option<String>,
+    pub preview_is_text: bool,
+    pub more_bytes: Option<String>,
+    pub action: Option<Action>,
+    pub query_app: Option<String>,
+    pub error: Option<String>,
+    pub copy: Option<String>,
+}
+
+enum Request {
+    Connect {
+        url: String,
+        code: String,
+        insecure: bool,
+    },
+    Probe {
+        ticket: u64,
+        host: String,
+        source: String,
+    },
+    Poke {
+        ticket: u64,
+        app: String,
+        mark: String,
+        body: Json,
+    },
+    Follow {
+        node: NodeId,
+        gen: u32,
+        app: String,
+        alive: Arc<AtomicBool>,
+    },
+    HangUp,
+}
+
+enum Response {
+    Connected(Result<(String, String), String>),
+    Probe {
+        ticket: u64,
+        result: Result<(Noun, Cost), String>,
+    },
+    Poke {
+        ticket: u64,
+        result: Result<(), String>,
+    },
+    Event {
+        node: NodeId,
+        gen: u32,
+        event: Result<(String, Noun), String>,
+    },
+    HungUp,
+}
+
+enum JobKind {
+    Apps,
+    Root {
+        spec: Arc<RootSpec>,
+        link: bool,
+        reused: Option<(u64, Arc<Cape>)>,
+    },
+    Fields {
+        fields: Vec<Field>,
+    },
+    List {
+        offset: u64,
+    },
+    Tree {
+        first: bool,
+    },
+    Bytes,
+    Poke {
+        done: String,
+    },
+}
+
+struct Job {
+    ticket: u64,
+    node: NodeId,
+    gen: u32,
+    kind: JobKind,
+    send: Wire,
+}
+
+enum Wire {
+    Probe {
+        host: String,
+        source: String,
+    },
+    Poke {
+        app: String,
+        mark: String,
+        body: Json,
+    },
+}
+
+struct Seed {
+    step: Step,
+    wine: Arc<Wine>,
+    p: P,
+    count: Option<u64>,
+    face: Option<String>,
+    key: Option<(Arc<Wine>, P)>,
+    index: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Spot {
+    place: NodeId,
+    names: Vec<String>,
+}
+
+pub struct Model {
+    tx: Sender<Request>,
+    rx: Receiver<Response>,
+    nodes: Vec<Node>,
+    free: Vec<NodeId>,
+    pub sections: Vec<(&'static str, Vec<NodeId>)>,
+    pub place: NodeId,
+    /// The selected row of each column, left to right.
+    pub path: Vec<NodeId>,
+    queue: VecDeque<Job>,
+    flying: Option<Job>,
+    ticket: u64,
+    pub conn: Conn,
+    pub last: Option<Cost>,
+    pub requests: u64,
+    pub notice: Option<(String, bool)>,
+    capes: HashMap<(String, String), (u64, Arc<Cape>)>,
+    walk: Option<VecDeque<String>>,
+    history: Vec<Spot>,
+    cursor: usize,
+}
+
+fn worker(rx: Receiver<Request>, tx: Sender<Response>, wake: Wake) {
+    let mut ship: Option<Arc<Ship>> = None;
+    for request in rx {
+        let sent = match request {
+            Request::Connect {
+                url,
+                code,
+                insecure,
+            } => {
+                let result = Ship::connect(&url, &code, insecure).map(|s| {
+                    let summary = (s.name.clone(), s.base.clone());
+                    ship = Some(Arc::new(s));
+                    summary
+                });
+                tx.send(Response::Connected(result))
+            }
+            Request::Probe {
+                ticket,
+                host,
+                source,
+            } => {
+                let result = match &ship {
+                    Some(ship) => ship.probe(&host, &source),
+                    None => Err("not connected".into()),
+                };
+                tx.send(Response::Probe { ticket, result })
+            }
+            Request::Poke {
+                ticket,
+                app,
+                mark,
+                body,
+            } => {
+                let result = match &ship {
+                    Some(ship) => ship.poke(&app, &mark, body),
+                    None => Err("not connected".into()),
+                };
+                tx.send(Response::Poke { ticket, result })
+            }
+            Request::Follow {
+                node,
+                gen,
+                app,
+                alive,
+            } => {
+                if let Some(ship) = ship.clone() {
+                    let (tx, wake) = (tx.clone(), wake.clone());
+                    std::thread::spawn(move || {
+                        let keep = || alive.load(Ordering::Relaxed);
+                        let mut feed = |mark: String, noun: Noun| {
+                            let sent = tx.send(Response::Event {
+                                node,
+                                gen,
+                                event: Ok((mark, noun)),
+                            });
+                            wake();
+                            sent.is_ok()
+                        };
+                        // Older copies of the verb library only have the plain log.
+                        let mut outcome =
+                            ship.follow(&app, &["verb", "events-plus"], &keep, &mut feed);
+                        if matches!(&outcome, Err(refusal) if refusal.refused) {
+                            outcome = ship.follow(&app, &["verb", "events"], &keep, &mut feed);
+                        }
+                        if let (Err(refusal), true) = (outcome, keep()) {
+                            let message = if refusal.refused {
+                                format!("%{app} is not wrapped with the verb library, so it has no event log.")
+                            } else {
+                                refusal.message
+                            };
+                            let _ = tx.send(Response::Event {
+                                node,
+                                gen,
+                                event: Err(message),
+                            });
+                            wake();
+                        }
+                    });
+                }
+                Ok(())
+            }
+            Request::HangUp => {
+                if let Some(ship) = &ship {
+                    ship.hang_up();
+                }
+                tx.send(Response::HungUp)
+            }
+        };
+        if sent.is_err() {
+            return;
+        }
+        wake();
+    }
+}
+
+impl Model {
+    pub fn new(wake: Wake) -> Model {
+        let (tx, worker_rx) = channel();
+        let (worker_tx, rx) = channel();
+        std::thread::spawn(move || worker(worker_rx, worker_tx, wake));
+        let mut model = Model {
+            tx,
+            rx,
+            nodes: Vec::new(),
+            free: Vec::new(),
+            sections: Vec::new(),
+            place: 0,
+            path: Vec::new(),
+            queue: VecDeque::new(),
+            flying: None,
+            ticket: 0,
+            conn: Conn::Offline(None),
+            last: None,
+            requests: 0,
+            notice: None,
+            capes: HashMap::new(),
+            walk: None,
+            history: Vec::new(),
+            cursor: 0,
+        };
+        model.build_places();
+        model
+    }
+
+    fn build_places(&mut self) {
+        self.nodes.clear();
+        self.free.clear();
+        self.path.clear();
+        self.queue.clear();
+        self.flying = None;
+        self.history.clear();
+        self.cursor = 0;
+        self.walk = None;
+        let system = |family: Family, expr: String| {
+            What::Root(Arc::new(RootSpec {
+                host: HOST.into(),
+                expr,
+                family,
+                fallback: None,
+            }))
+        };
+        let eyre = |mold: &str, what: &str| {
+            system(
+                Family::Plain,
+                probe::scry(mold, "e", &format!("%{what}"), "~"),
+            )
+        };
+        let places: Vec<(&'static str, Vec<(&str, Icon, What)>)> = vec![
+            (
+                "Gall",
+                vec![
+                    ("Apps", Icon::Apps, What::Apps),
+                    (
+                        "Threads",
+                        Icon::Threads,
+                        system(
+                            Family::Threads,
+                            probe::scry("(list (list @ta))", "gx", "%spider", "/tree/noun"),
+                        ),
+                    ),
+                ],
+            ),
+            (
+                "Ames",
+                vec![
+                    (
+                        "Peers",
+                        Icon::Network,
+                        system(
+                            Family::Peers,
+                            probe::scry("(map ship ?(%alien %known))", "ax", "%$", "/peers"),
+                        ),
+                    ),
+                    (
+                        "Chums",
+                        Icon::Network,
+                        system(
+                            Family::Chums,
+                            probe::scry("(map ship ?(%alien %known))", "ax", "%$", "/chums"),
+                        ),
+                    ),
+                ],
+            ),
+            (
+                "Behn",
+                vec![(
+                    "Timers",
+                    Icon::Clock,
+                    system(
+                        Family::Plain,
+                        probe::scry("(list [date=@da =duct])", "bx", "%$", "/debug/timers"),
+                    ),
+                )],
+            ),
+            (
+                "Clay",
+                vec![(
+                    "Desks",
+                    Icon::Disk,
+                    system(
+                        Family::Desks,
+                        "=>  +  ^-  (map desk domo:clay)  %-  ~(gas by *(map desk domo:clay))  %+  turn  \
+                         ~(tap in .^((set desk) %cd (scot %p our.bowl) %$ (scot %da now.bowl) /))  \
+                         |=  d=desk  [d .^(domo:clay %cv (scot %p our.bowl) d (scot %da now.bowl) /)]"
+                            .into(),
+                    ),
+                )],
+            ),
+            (
+                "Eyre",
+                vec![
+                    (
+                        "Bindings",
+                        Icon::Globe,
+                        eyre("(list [=binding:eyre =duct =action:eyre])", "bindings"),
+                    ),
+                    (
+                        "Cache",
+                        Icon::Globe,
+                        system(
+                            Family::Cache,
+                            probe::scry(
+                                "(map url=@t [aeon=@ud val=(unit cache-entry:eyre)])",
+                                "e",
+                                "%cache",
+                                "~",
+                            ),
+                        ),
+                    ),
+                    (
+                        "Connections",
+                        Icon::Globe,
+                        eyre("(map duct outstanding-connection:eyre)", "connections"),
+                    ),
+                    (
+                        "Authentication",
+                        Icon::Globe,
+                        eyre("authentication-state:eyre", "authentication-state"),
+                    ),
+                    ("Channels", Icon::Globe, eyre("channel-state:eyre", "channel-state")),
+                ],
+            ),
+        ];
+        self.sections = places
+            .into_iter()
+            .map(|(section, items)| {
+                let ids = items
+                    .into_iter()
+                    .map(|(name, icon, what)| {
+                        self.alloc(Node {
+                            parent: None,
+                            gen: 0,
+                            name: name.into(),
+                            detail: String::new(),
+                            icon,
+                            what,
+                            kids: Kids::Unloaded,
+                        })
+                    })
+                    .collect();
+                (section, ids)
+            })
+            .collect();
+        self.place = self.sections[0].1[0];
+    }
+
+    // ---- arena -----------------------------------------------------------
+
+    fn alloc(&mut self, mut node: Node) -> NodeId {
+        match self.free.pop() {
+            Some(id) => {
+                node.gen = self.nodes[id].gen + 1;
+                self.nodes[id] = node;
+                id
+            }
+            None => {
+                self.nodes.push(node);
+                self.nodes.len() - 1
+            }
+        }
+    }
+
+    pub fn node(&self, id: NodeId) -> &Node {
+        &self.nodes[id]
+    }
+
+    fn value(&self, id: NodeId) -> Option<&ValueNode> {
+        match &self.nodes[id].what {
+            What::Value(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn value_mut(&mut self, id: NodeId) -> Option<&mut ValueNode> {
+        match &mut self.nodes[id].what {
+            What::Value(v) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Release everything below a node.
+    fn prune(&mut self, id: NodeId) {
+        let mut stack = match std::mem::replace(&mut self.nodes[id].kids, Kids::Unloaded) {
+            Kids::Loaded { ids, .. } => ids,
+            _ => Vec::new(),
+        };
+        while let Some(child) = stack.pop() {
+            let node = &mut self.nodes[child];
+            if let Kids::Loaded { ids, .. } = std::mem::replace(&mut node.kids, Kids::Leaf) {
+                stack.extend(ids);
+            }
+            if let What::Events {
+                live: Some(live), ..
+            } = &node.what
+            {
+                live.store(false, Ordering::Relaxed);
+            }
+            node.what = What::Gone;
+            node.gen += 1;
+            self.free.push(child);
+        }
+    }
+
+    pub fn children(&self, id: NodeId) -> &[NodeId] {
+        match &self.nodes[id].kids {
+            Kids::Loaded { ids, .. } => ids,
+            _ => &[],
+        }
+    }
+
+    // ---- connection ------------------------------------------------------
+
+    pub fn connect(&mut self, url: &str, code: &str, insecure: bool) {
+        self.conn = Conn::Connecting;
+        let _ = self.tx.send(Request::Connect {
+            url: url.to_string(),
+            code: code.to_string(),
+            insecure,
+        });
+    }
+
+    /// Stop listening to anything, before the program goes away. Waits a
+    /// moment for the ship to be told, but not for long.
+    pub fn shutdown(&mut self) {
+        let mut listening = false;
+        for node in &mut self.nodes {
+            if let What::Events { live, .. } = &mut node.what {
+                if let Some(alive) = live.take() {
+                    alive.store(false, Ordering::Relaxed);
+                    listening = true;
+                }
+            }
+        }
+        if !listening || self.tx.send(Request::HangUp).is_err() {
+            return;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+            match self.rx.recv_timeout(left) {
+                Ok(Response::HungUp) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    pub fn online(&self) -> bool {
+        matches!(self.conn, Conn::Online { .. })
+    }
+
+    pub fn disconnect(&mut self) {
+        self.conn = Conn::Offline(None);
+        self.build_places();
+    }
+
+    /// Whether anything is still being fetched.
+    pub fn busy(&self) -> bool {
+        self.flying.is_some()
+            || !self.queue.is_empty()
+            || self.walk.is_some()
+            || matches!(self.conn, Conn::Connecting)
+    }
+
+    pub fn loading(&self) -> bool {
+        self.flying.is_some() || !self.queue.is_empty()
+    }
+
+    /// Apply whatever the worker has finished. Returns whether anything changed.
+    pub fn pump(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(response) = self.rx.try_recv() {
+            self.absorb(response);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Like `pump`, but waits for the next answer.
+    pub fn pump_wait(&mut self, timeout: Duration) -> bool {
+        match self.rx.recv_timeout(timeout) {
+            Ok(response) => {
+                self.absorb(response);
+                self.pump();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn absorb(&mut self, response: Response) {
+        match response {
+            Response::Connected(Ok((name, base))) => {
+                self.build_places();
+                self.capes.clear();
+                self.conn = Conn::Online { name, base };
+                let place = self.place;
+                self.expand(place);
+                self.record();
+            }
+            Response::Connected(Err(err)) => self.conn = Conn::Offline(Some(err)),
+            Response::Probe { ticket, result } => {
+                let Some(job) = self.flying.take_if(|job| job.ticket == ticket) else {
+                    return;
+                };
+                self.requests += 1;
+                let result = result.map(|(noun, cost)| {
+                    self.last = Some(cost);
+                    noun
+                });
+                self.finish(job, result);
+            }
+            Response::Poke { ticket, result } => {
+                let Some(job) = self.flying.take_if(|job| job.ticket == ticket) else {
+                    return;
+                };
+                self.finish(
+                    job,
+                    result.map(|()| Noun::Atom(crate::noun::Atom::from_u64(0))),
+                );
+            }
+            Response::Event { node, gen, event } => self.on_event(node, gen, event),
+            Response::HungUp => {}
+        }
+        self.dispatch();
+        self.advance_walk();
+    }
+
+    // ---- queue -----------------------------------------------------------
+
+    fn enqueue(&mut self, node: NodeId, kind: JobKind, send: Result<Wire, String>) {
+        let send = match send {
+            Ok(send) => send,
+            Err(err) => {
+                self.fail(node, &kind, err);
+                return;
+            }
+        };
+        self.ticket += 1;
+        let job = Job {
+            ticket: self.ticket,
+            node,
+            gen: self.nodes[node].gen,
+            kind,
+            send,
+        };
+        self.queue.push_back(job);
+        self.dispatch();
+    }
+
+    fn probe(&mut self, node: NodeId, kind: JobKind, spec: &RootSpec, steps: &[Step], op: &Op) {
+        let send = probe::source(&spec.expr, steps, op).map(|source| Wire::Probe {
+            host: spec.host.clone(),
+            source,
+        });
+        self.enqueue(node, kind, send);
+    }
+
+    fn dispatch(&mut self) {
+        if self.flying.is_some() || !self.online() {
+            return;
+        }
+        let Some(job) = self.queue.pop_front() else {
+            return;
+        };
+        let request = match &job.send {
+            Wire::Probe { host, source } => Request::Probe {
+                ticket: job.ticket,
+                host: host.clone(),
+                source: source.clone(),
+            },
+            Wire::Poke { app, mark, body } => Request::Poke {
+                ticket: job.ticket,
+                app: app.clone(),
+                mark: mark.clone(),
+                body: body.clone(),
+            },
+        };
+        if self.tx.send(request).is_ok() {
+            self.flying = Some(job);
+        }
+    }
+
+    /// Forget queued work for columns that are no longer on screen.
+    fn drop_unwanted(&mut self) {
+        let mut dropped = Vec::new();
+        let (place, path) = (self.place, self.path.clone());
+        self.queue.retain(|job| {
+            let keep = matches!(job.kind, JobKind::Poke { .. })
+                || job.node == place
+                || path.contains(&job.node);
+            if !keep {
+                dropped.push((job.node, job.gen));
+            }
+            keep
+        });
+        for (node, gen) in dropped {
+            if self.nodes[node].gen != gen {
+                continue;
+            }
+            match &mut self.nodes[node].kids {
+                kids @ Kids::Loading => *kids = Kids::Unloaded,
+                Kids::Loaded { loading_more, .. } => *loading_more = false,
+                _ => {}
+            }
+            if let Some(blob) = self.value_mut(node).and_then(|v| v.blob.as_mut()) {
+                blob.loading = false;
+            }
+        }
+    }
+
+    fn fail(&mut self, node: NodeId, kind: &JobKind, err: String) {
+        match kind {
+            JobKind::Poke { .. } => self.notice = Some((err, true)),
+            JobKind::Bytes => {
+                if let Some(blob) = self.value_mut(node).and_then(|v| v.blob.as_mut()) {
+                    blob.loading = false;
+                }
+                self.notice = Some((err, true));
+            }
+            _ => match &mut self.nodes[node].kids {
+                Kids::Loaded { loading_more, .. } => {
+                    *loading_more = false;
+                    self.notice = Some((err, true));
+                }
+                kids => *kids = Kids::Failed(err),
+            },
+        }
+    }
+
+    fn wanted(&self, node: NodeId) -> bool {
+        node == self.place || self.path.contains(&node)
+    }
+
+    fn finish(&mut self, job: Job, result: Result<Noun, String>) {
+        let node = job.node;
+        if self.nodes[node].gen != job.gen || matches!(self.nodes[node].what, What::Gone) {
+            return;
+        }
+        let noun = match result {
+            Ok(noun) => noun,
+            Err(err) => {
+                if let JobKind::Root {
+                    spec, link: false, ..
+                } = &job.kind
+                {
+                    if let Some(other) = spec.fallback.clone() {
+                        // Keep the one that works, so a reload asks once.
+                        self.nodes[node].what = What::Root(other.clone());
+                        self.load_root(node, other, false);
+                        return;
+                    }
+                }
+                self.fail(node, &job.kind, err);
+                return;
+            }
+        };
+        let outcome = match job.kind {
+            JobKind::Apps => self.on_apps(node, &noun),
+            JobKind::Root { spec, link, reused } => self.on_root(node, spec, link, reused, &noun),
+            JobKind::Fields { fields } => self.on_fields(node, fields, &noun),
+            JobKind::List { offset } => self.on_list(node, offset, &noun),
+            JobKind::Tree { first } => self.on_tree(node, first, &noun),
+            JobKind::Bytes => self.on_bytes(node, &noun),
+            JobKind::Poke { done } => {
+                self.notice = Some((done, false));
+                if self.wanted(node) {
+                    self.refresh(false);
+                }
+                Ok(())
+            }
+        };
+        if let Err(err) = outcome {
+            self.nodes[node].kids = Kids::Failed(format!("unexpected answer from the ship: {err}"));
+        }
+    }
+
+    // ---- loading ---------------------------------------------------------
+
+    /// Load the contents of a node if they are not loaded yet.
+    pub fn expand(&mut self, id: NodeId) {
+        if !matches!(self.nodes[id].kids, Kids::Unloaded) || !self.online() {
+            return;
+        }
+        match &self.nodes[id].what {
+            What::Apps => {
+                self.nodes[id].kids = Kids::Loading;
+                let spec = RootSpec {
+                    host: HOST.into(),
+                    expr: "=>  +  %-  zing  %+  turn  \
+                           ~(tap in .^((set desk) %cd (scot %p our.bowl) %$ (scot %da now.bowl) /))  \
+                           |=  d=desk  %+  turn  \
+                           ~(tap in .^((set [dude:gall ?]) %ge (scot %p our.bowl) d (scot %da now.bowl) /$))  \
+                           |=  [a=dude:gall r=?]  [a d r]"
+                        .into(),
+                    family: Family::Plain,
+                    fallback: None,
+                };
+                self.probe(id, JobKind::Apps, &spec, &[], &Op::Whole);
+            }
+            What::Root(spec) => {
+                let spec = spec.clone();
+                self.load_root(id, spec, false);
+            }
+            What::Value(v) => match (&v.link, &v.linked) {
+                (Some(link), None) => {
+                    let link = link.clone();
+                    self.load_root(id, link, true);
+                }
+                _ => self.expand_value(id),
+            },
+            What::Events { .. } => self.follow(id),
+            _ => {}
+        }
+    }
+
+    fn load_root(&mut self, id: NodeId, spec: Arc<RootSpec>, link: bool) {
+        self.nodes[id].kids = Kids::Loading;
+        let reused = self
+            .capes
+            .get(&(spec.host.clone(), spec.expr.clone()))
+            .cloned();
+        let op = match reused {
+            Some(_) => Op::Reroot {
+                budget: ROOT_BUDGET,
+            },
+            None => Op::Root {
+                budget: ROOT_BUDGET,
+            },
+        };
+        self.probe(
+            id,
+            JobKind::Root {
+                spec: spec.clone(),
+                link,
+                reused,
+            },
+            &spec,
+            &[],
+            &op,
+        );
+    }
+
+    fn on_root(
+        &mut self,
+        id: NodeId,
+        spec: Arc<RootSpec>,
+        link: bool,
+        reused: Option<(u64, Arc<Cape>)>,
+        noun: &Noun,
+    ) -> Result<(), String> {
+        let (mug, rest) = noun.pair().ok_or("root: not a cell")?;
+        let mug = mug.as_u64().ok_or("root: bad mug")?;
+        let key = (spec.host.clone(), spec.expr.clone());
+        let (cape, value) = match reused {
+            Some((old, cape)) if old == mug => (cape, rest),
+            Some(_) => {
+                // The type changed under us: fetch it again.
+                self.capes.remove(&key);
+                self.nodes[id].kids = Kids::Unloaded;
+                self.load_root(id, spec, link);
+                return Ok(());
+            }
+            None => {
+                let (cape, value) = rest.pair().ok_or("root: no cape")?;
+                (Arc::new(Cape::from_noun(cape)?), value)
+            }
+        };
+        self.capes.insert(key, (mug, cape.clone()));
+        let top = cape.top.clone();
+        let info = Arc::new(RootInfo { spec, cape });
+        let value = ValueNode::new(info, Vec::new(), top, P::from_noun(value), None);
+        let node = &mut self.nodes[id];
+        if link {
+            let What::Value(outer) = &mut node.what else {
+                return Err("link: not a value".into());
+            };
+            let contents = value.has_contents();
+            outer.linked = Some(Box::new(value));
+            node.kids = if contents { Kids::Unloaded } else { Kids::Leaf };
+        } else {
+            node.detail = value.summary();
+            node.kids = if value.expandable() {
+                Kids::Unloaded
+            } else {
+                Kids::Leaf
+            };
+            node.what = What::Value(Box::new(value));
+        }
+        if self.wanted(id) {
+            self.expand(id);
+        }
+        Ok(())
+    }
+
+    fn on_apps(&mut self, id: NodeId, noun: &Noun) -> Result<(), String> {
+        let mut apps = Vec::new();
+        for item in noun.list() {
+            let (name, rest) = item.pair().ok_or("apps: bad row")?;
+            let (desk, running) = rest.pair().ok_or("apps: bad row")?;
+            apps.push((
+                name.text().ok_or("apps: bad name")?,
+                desk.text().ok_or("apps: bad desk")?,
+                running.is_null(),
+            ));
+        }
+        apps.sort();
+        let mut ids = Vec::with_capacity(apps.len());
+        for (name, desk, running) in apps {
+            let app = self.alloc(Node {
+                parent: Some(id),
+                gen: 0,
+                name: name.clone(),
+                detail: if running {
+                    format!("%{desk}")
+                } else {
+                    format!("%{desk} · suspended")
+                },
+                icon: if running { Icon::App } else { Icon::AppOff },
+                what: What::App { desk, running },
+                kids: Kids::Leaf,
+            });
+            if running {
+                let root = |host: &str, expr: String| {
+                    What::Root(Arc::new(RootSpec {
+                        host: host.into(),
+                        expr,
+                        family: Family::Plain,
+                        fallback: None,
+                    }))
+                };
+                let parts = vec![
+                    ("State", Icon::Folder, root(&name, "-".into())),
+                    (
+                        "Subscriptions",
+                        Icon::Link,
+                        What::Root(subscriptions(&name)),
+                    ),
+                    (
+                        "Events",
+                        Icon::Pulse,
+                        What::Events {
+                            app: name.clone(),
+                            live: None,
+                            note: None,
+                            feed: None,
+                            seen: 0,
+                        },
+                    ),
+                ];
+                let kids = parts
+                    .into_iter()
+                    .map(|(part, icon, what)| {
+                        self.alloc(Node {
+                            parent: Some(app),
+                            gen: 0,
+                            name: part.into(),
+                            detail: String::new(),
+                            icon,
+                            what,
+                            kids: Kids::Unloaded,
+                        })
+                    })
+                    .collect();
+                self.nodes[app].kids = Kids::Loaded {
+                    ids: kids,
+                    total: None,
+                    more: None,
+                    loading_more: false,
+                };
+            }
+            ids.push(app);
+        }
+        let total = Some(ids.len() as u64);
+        self.nodes[id].kids = Kids::Loaded {
+            ids,
+            total,
+            more: None,
+            loading_more: false,
+        };
+        Ok(())
+    }
+
+    fn expand_value(&mut self, id: NodeId) {
+        let Some(outer) = self.value(id) else { return };
+        let body = outer.body();
+        let cape = body.root.cape.clone();
+        let spec = body.root.spec.clone();
+        let base = body.base();
+        let whole = body.seen.value.complete();
+        match body.kind {
+            Kind::Tuple | Kind::Cell => {
+                let fields = cape.fields(&body.seen);
+                if whole {
+                    let seeds = fields
+                        .into_iter()
+                        .map(|f| Seed {
+                            p: body.seen.value.at(&f.axis),
+                            step: Step::Ax(f.axis),
+                            wine: f.wine,
+                            count: None,
+                            face: f.name,
+                            key: None,
+                            index: None,
+                        })
+                        .collect();
+                    let ids = self.grow(id, seeds);
+                    self.set_loaded(id, ids, None, None);
+                } else {
+                    let asks = fields
+                        .iter()
+                        .map(|f| FieldAsk {
+                            axis: f.axis.clone(),
+                            budget: FIELD_BUDGET,
+                            count: static_count(&cape, &f.wine),
+                        })
+                        .collect();
+                    self.nodes[id].kids = Kids::Loading;
+                    self.probe(
+                        id,
+                        JobKind::Fields { fields },
+                        &spec,
+                        &base,
+                        &Op::Fields(asks),
+                    );
+                }
+            }
+            Kind::List => {
+                if whole {
+                    let item = cape.item(&body.seen);
+                    let seeds: Vec<Seed> = body
+                        .seen
+                        .value
+                        .items()
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, p)| Seed {
+                            step: Step::Item(i as u64),
+                            wine: item.clone(),
+                            p: p.clone(),
+                            count: None,
+                            face: None,
+                            key: None,
+                            index: Some(i as u64),
+                        })
+                        .collect();
+                    let total = seeds.len() as u64;
+                    let ids = self.grow(id, seeds);
+                    self.set_loaded(id, ids, Some(total), None);
+                } else {
+                    self.nodes[id].kids = Kids::Loading;
+                    let op = Op::List {
+                        offset: 0,
+                        limit: PAGE,
+                        budget: ITEM_BUDGET,
+                    };
+                    self.probe(id, JobKind::List { offset: 0 }, &spec, &base, &op);
+                }
+            }
+            Kind::Map | Kind::Set => {
+                let node = cape.item(&body.seen);
+                let entry = cape.entry(&node);
+                if whole {
+                    let seeds: Vec<Seed> = body
+                        .seen
+                        .value
+                        .entries()
+                        .into_iter()
+                        .filter_map(|(axis, n)| tree_seed(&node, &entry, axis, n.clone()))
+                        .collect();
+                    let total = seeds.len() as u64;
+                    let mut ids = self.grow(id, seeds);
+                    self.sort_by_key(&mut ids);
+                    self.set_loaded(id, ids, Some(total), None);
+                } else {
+                    self.nodes[id].kids = Kids::Loading;
+                    let op = Op::Tree {
+                        cursor: None,
+                        limit: PAGE,
+                        descending: false,
+                        pair: entry.is_some().then_some((KEY_BUDGET, VALUE_BUDGET)),
+                        budget: ITEM_BUDGET,
+                        count: true,
+                    };
+                    self.probe(id, JobKind::Tree { first: true }, &spec, &base, &op);
+                }
+            }
+            _ => self.nodes[id].kids = Kids::Leaf,
+        }
+    }
+
+    fn set_loaded(&mut self, id: NodeId, ids: Vec<NodeId>, total: Option<u64>, more: Option<More>) {
+        self.nodes[id].kids = Kids::Loaded {
+            ids,
+            total,
+            more,
+            loading_more: false,
+        };
+    }
+
+    fn sort_by_key(&self, ids: &mut [NodeId]) {
+        ids.sort_by(|&a, &b| match (self.value(a), self.value(b)) {
+            (Some(a), Some(b)) => match (&a.key, &b.key) {
+                (Some((_, ka)), Some((_, kb))) => compare(ka, kb),
+                _ => compare(&a.seen.value, &b.seen.value),
+            },
+            _ => std::cmp::Ordering::Equal,
+        });
+    }
+
+    /// Turn fetched values into rows under `parent`.
+    fn grow(&mut self, parent: NodeId, seeds: Vec<Seed>) -> Vec<NodeId> {
+        let Some(outer) = self.value(parent) else {
+            return Vec::new();
+        };
+        let body = outer.body();
+        let root = body.root.clone();
+        let base = body.base();
+        let tag = body.tag.clone();
+        let parent_face = body.face.clone();
+        let depth = body.depth;
+        let mut ids = Vec::with_capacity(seeds.len());
+        for seed in seeds {
+            let mut steps = base.clone();
+            steps.push(seed.step);
+            let mut value = ValueNode::new(root.clone(), steps, seed.wine, seed.p, seed.count);
+            value.face = seed.face.or_else(|| value.seen.face.clone());
+            value.key = seed.key;
+            value.tag = tag.clone();
+            value.depth = depth + 1;
+            apply_rules(&mut value, parent_face.as_deref());
+            let (name, detail) = label(&value, seed.index);
+            let icon = icon_for(&value);
+            let kids = if value.expandable() {
+                Kids::Unloaded
+            } else {
+                Kids::Leaf
+            };
+            ids.push(self.alloc(Node {
+                parent: Some(parent),
+                gen: 0,
+                name,
+                detail,
+                icon,
+                what: What::Value(Box::new(value)),
+                kids,
+            }));
+        }
+        ids
+    }
+
+    fn on_fields(&mut self, id: NodeId, fields: Vec<Field>, noun: &Noun) -> Result<(), String> {
+        let answers = noun.list();
+        if answers.len() != fields.len() {
+            return Err("fields: wrong number of answers".into());
+        }
+        let cape = self
+            .value(id)
+            .ok_or("fields: not a value")?
+            .body()
+            .root
+            .cape
+            .clone();
+        let mut seeds = Vec::with_capacity(fields.len());
+        for (field, answer) in fields.into_iter().zip(answers) {
+            let (p, count) = answer.pair().ok_or("fields: bad answer")?;
+            let counted = static_count(&cape, &field.wine) != Count::None;
+            seeds.push(Seed {
+                step: Step::Ax(field.axis),
+                wine: field.wine,
+                p: P::from_noun(p),
+                count: if counted { count.as_u64() } else { None },
+                face: field.name,
+                key: None,
+                index: None,
+            });
+        }
+        let ids = self.grow(id, seeds);
+        self.set_loaded(id, ids, None, None);
+        Ok(())
+    }
+
+    fn on_list(&mut self, id: NodeId, offset: u64, noun: &Noun) -> Result<(), String> {
+        let (total, items) = noun.pair().ok_or("list: not a cell")?;
+        let total = total.as_u64().ok_or("list: bad length")?;
+        let item = {
+            let body = self.value(id).ok_or("list: not a value")?.body();
+            body.root.cape.item(&body.seen)
+        };
+        let seeds: Vec<Seed> = items
+            .list()
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| Seed {
+                step: Step::Item(offset + i as u64),
+                wine: item.clone(),
+                p: P::from_noun(p),
+                count: None,
+                face: None,
+                key: None,
+                index: Some(offset + i as u64),
+            })
+            .collect();
+        let fresh = self.grow(id, seeds);
+        let mut ids = match std::mem::replace(&mut self.nodes[id].kids, Kids::Unloaded) {
+            Kids::Loaded { ids, .. } if offset != 0 => ids,
+            _ => Vec::new(),
+        };
+        ids.extend(fresh);
+        let loaded = ids.len() as u64;
+        let more = (loaded < total).then_some(More::List(loaded));
+        self.set_count(id, total);
+        self.set_loaded(id, ids, Some(total), more);
+        Ok(())
+    }
+
+    fn on_tree(&mut self, id: NodeId, first: bool, noun: &Noun) -> Result<(), String> {
+        let (size, rows) = noun.pair().ok_or("tree: not a cell")?;
+        let (node, entry) = {
+            let body = self.value(id).ok_or("tree: not a value")?.body();
+            let node = body.root.cape.item(&body.seen);
+            let entry = body.root.cape.entry(&node);
+            (node, entry)
+        };
+        let mut seeds = Vec::new();
+        let mut last = None;
+        // The walk emits newest first.
+        for row in rows.list().into_iter().rev() {
+            let (axis, rest) = row.pair().ok_or("tree: bad row")?;
+            let axis = axis
+                .atom()
+                .and_then(Axis::from_atom)
+                .ok_or("tree: bad axis")?;
+            last = Some(axis.clone());
+            let item = match &entry {
+                Some(_) => {
+                    let (k, v) = rest.pair().ok_or("tree: bad pair")?;
+                    P::Cell(Arc::new(P::from_noun(k)), Arc::new(P::from_noun(v)))
+                }
+                None => P::from_noun(rest),
+            };
+            seeds.extend(tree_seed(&node, &entry, axis, item));
+        }
+        let fresh = self.grow(id, seeds);
+        let (mut ids, known) = match std::mem::replace(&mut self.nodes[id].kids, Kids::Unloaded) {
+            Kids::Loaded { ids, total, .. } if !first => (ids, total),
+            _ => (Vec::new(), None),
+        };
+        let total = if first { size.as_u64() } else { known };
+        let got_any = !fresh.is_empty();
+        ids.extend(fresh);
+        let loaded = ids.len() as u64;
+        let complete = !got_any || total.is_some_and(|t| loaded >= t);
+        let more = match (complete, last) {
+            (false, Some(axis)) => Some(More::Tree(axis)),
+            _ => None,
+        };
+        if more.is_none() && first {
+            self.sort_by_key(&mut ids);
+        }
+        if let Some(total) = total {
+            self.set_count(id, total);
+        }
+        self.set_loaded(id, ids, total, more);
+        Ok(())
+    }
+
+    fn set_count(&mut self, id: NodeId, total: u64) {
+        let is_place = self.nodes[id].parent.is_none();
+        let Some(value) = self.value_mut(id) else {
+            return;
+        };
+        // A row that stands for another scry keeps describing its own value.
+        let own = value.linked.is_none();
+        let body = match value.linked.as_deref_mut() {
+            Some(linked) => linked,
+            None => value,
+        };
+        body.count = Some(total);
+        let summary = body.summary();
+        let node = &mut self.nodes[id];
+        if own && (is_place || !node.detail.is_empty()) {
+            node.detail = summary;
+        }
+    }
+
+    /// Fetch the next page of a long list, map or set.
+    pub fn load_more(&mut self, id: NodeId) {
+        let Kids::Loaded {
+            more: Some(more),
+            loading_more,
+            ..
+        } = &mut self.nodes[id].kids
+        else {
+            return;
+        };
+        if *loading_more {
+            return;
+        }
+        *loading_more = true;
+        let (kind, op) = match more {
+            More::List(offset) => (
+                JobKind::List { offset: *offset },
+                Op::List {
+                    offset: *offset,
+                    limit: PAGE,
+                    budget: ITEM_BUDGET,
+                },
+            ),
+            More::Tree(cursor) => (
+                JobKind::Tree { first: false },
+                Op::Tree {
+                    cursor: Some(cursor.clone()),
+                    limit: PAGE,
+                    descending: false,
+                    pair: None,
+                    budget: ITEM_BUDGET,
+                    count: false,
+                },
+            ),
+        };
+        let Some(body) = self.value(id).map(ValueNode::body) else {
+            return;
+        };
+        let op = match op {
+            Op::Tree {
+                cursor,
+                limit,
+                descending,
+                budget,
+                count,
+                ..
+            } => {
+                let node = body.root.cape.item(&body.seen);
+                let pair = body
+                    .root
+                    .cape
+                    .entry(&node)
+                    .is_some()
+                    .then_some((KEY_BUDGET, VALUE_BUDGET));
+                Op::Tree {
+                    cursor,
+                    limit,
+                    descending,
+                    pair,
+                    budget,
+                    count,
+                }
+            }
+            other => other,
+        };
+        let (spec, base) = (body.root.spec.clone(), body.base());
+        self.probe(id, kind, &spec, &base, &op);
+    }
+
+    /// Fetch more of a large atom's bytes for the inspector.
+    pub fn load_bytes(&mut self, id: NodeId) {
+        let Some(value) = self.value_mut(id) else {
+            return;
+        };
+        let P::Big { size, .. } = value.seen.value else {
+            return;
+        };
+        let blob = value.blob.get_or_insert_with(Blob::default);
+        if blob.loading || blob.bytes.len() as u64 >= size {
+            return;
+        }
+        blob.loading = true;
+        let op = Op::Bytes {
+            offset: blob.bytes.len() as u64,
+            len: BLOB_PAGE,
+        };
+        let (spec, base) = (value.root.spec.clone(), value.base());
+        self.probe(id, JobKind::Bytes, &spec, &base, &op);
+    }
+
+    fn on_bytes(&mut self, id: NodeId, noun: &Noun) -> Result<(), String> {
+        let bytes = noun.atom().ok_or("bytes: not an atom")?.0.clone();
+        let value = self.value_mut(id).ok_or("bytes: not a value")?;
+        let P::Big { size, .. } = value.seen.value else {
+            return Ok(());
+        };
+        let blob = value.blob.get_or_insert_with(Blob::default);
+        blob.loading = false;
+        let want = (size - blob.bytes.len() as u64).min(BLOB_PAGE as u64) as usize;
+        let start = blob.bytes.len();
+        blob.bytes.extend_from_slice(&bytes);
+        // An atom drops its high zero bytes; put back the ones inside the page.
+        blob.bytes.resize(start + want, 0);
+        Ok(())
+    }
+
+    // ---- events ----------------------------------------------------------
+
+    fn follow(&mut self, id: NodeId) {
+        let gen = self.nodes[id].gen;
+        let What::Events {
+            app,
+            live,
+            note,
+            feed,
+            seen,
+        } = &mut self.nodes[id].what
+        else {
+            return;
+        };
+        let alive = Arc::new(AtomicBool::new(true));
+        *live = Some(alive.clone());
+        (*note, *feed, *seen) = (None, None, 0);
+        let app = app.clone();
+        self.nodes[id].kids = Kids::Loaded {
+            ids: Vec::new(),
+            total: None,
+            more: None,
+            loading_more: false,
+        };
+        let _ = self.tx.send(Request::Follow {
+            node: id,
+            gen,
+            app,
+            alive,
+        });
+    }
+
+    fn on_event(&mut self, id: NodeId, gen: u32, event: Result<(String, Noun), String>) {
+        if id >= self.nodes.len() || self.nodes[id].gen != gen {
+            return;
+        }
+        let What::Events {
+            app,
+            live,
+            note,
+            feed,
+            seen,
+        } = &mut self.nodes[id].what
+        else {
+            return;
+        };
+        let (mark, noun) = match event {
+            Ok(fact) => fact,
+            Err(err) => {
+                *live = None;
+                *note = Some(err);
+                if self.selected() == id {
+                    self.walk = None;
+                }
+                return;
+            }
+        };
+        let plus = match mark.as_str() {
+            "verb-event-plus" => true,
+            "verb-event" => false,
+            _ => return,
+        };
+        // Stopping takes effect here at once, and on the ship a moment later.
+        if live.is_none() {
+            return;
+        }
+        let root = feed
+            .get_or_insert_with(|| {
+                let (path, cape) = if plus {
+                    ("/verb/events-plus", verb::event_plus())
+                } else {
+                    ("/verb/events", verb::event())
+                };
+                let spec = RootSpec {
+                    host: app.clone(),
+                    expr: path.into(),
+                    family: Family::Event,
+                    fallback: None,
+                };
+                Arc::new(RootInfo {
+                    spec: Arc::new(spec),
+                    cape: Arc::new(cape),
+                })
+            })
+            .clone();
+        *seen += 1;
+        let number = *seen;
+        let top = root.cape.top.clone();
+        let value = ValueNode::new(root, Vec::new(), top, P::whole(&noun), None);
+        let (name, detail) = event_label(&value);
+        let kids = if value.expandable() {
+            Kids::Unloaded
+        } else {
+            Kids::Leaf
+        };
+        let row = self.alloc(Node {
+            parent: Some(id),
+            gen: 0,
+            name: format!("{number:>4}  {name}"),
+            detail,
+            icon: Icon::Event,
+            what: What::Value(Box::new(value)),
+            kids,
+        });
+        let Kids::Loaded { ids, .. } = &mut self.nodes[id].kids else {
+            return;
+        };
+        ids.push(row);
+        // A busy agent would otherwise grow the log without end. The oldest
+        // rows go first, except one that is being looked at.
+        if ids.len() > MAX_EVENTS {
+            if let Some(at) = ids.iter().position(|old| !self.path.contains(old)) {
+                let old = ids.remove(at);
+                self.prune(old);
+                self.nodes[old].what = What::Gone;
+                self.nodes[old].gen += 1;
+                self.free.push(old);
+            }
+        }
+        if self.walk.is_some() && self.selected() == id {
+            self.advance_walk();
+        }
+    }
+
+    // ---- navigation ------------------------------------------------------
+
+    /// The node whose contents column `col` lists.
+    pub fn column_parent(&self, col: usize) -> NodeId {
+        if col == 0 {
+            self.place
+        } else {
+            self.path[col - 1]
+        }
+    }
+
+    /// How many columns there are to draw.
+    pub fn columns(&self) -> usize {
+        match self.path.last() {
+            Some(&last) if matches!(self.nodes[last].kids, Kids::Leaf) => self.path.len(),
+            _ => self.path.len() + 1,
+        }
+    }
+
+    pub fn selected(&self) -> NodeId {
+        self.path.last().copied().unwrap_or(self.place)
+    }
+
+    pub fn select_place(&mut self, id: NodeId) {
+        self.place = id;
+        self.path.clear();
+        self.walk = None;
+        self.drop_unwanted();
+        self.expand(id);
+        self.record();
+    }
+
+    /// Select a row in column `col`.
+    pub fn select(&mut self, col: usize, id: NodeId) {
+        self.path.truncate(col);
+        self.path.push(id);
+        self.walk = None;
+        self.drop_unwanted();
+        self.expand(id);
+        if matches!(self.value(id).map(|v| &v.seen.value), Some(P::Big { .. })) {
+            self.load_bytes(id);
+        }
+        self.record();
+    }
+
+    /// Deselect everything from column `col` on.
+    pub fn truncate(&mut self, col: usize) {
+        if self.path.len() > col {
+            self.path.truncate(col);
+            self.drop_unwanted();
+            self.record();
+        }
+    }
+
+    fn spot(&self) -> Spot {
+        Spot {
+            place: self.place,
+            names: self
+                .path
+                .iter()
+                .map(|&id| self.nodes[id].name.clone())
+                .collect(),
+        }
+    }
+
+    fn record(&mut self) {
+        let spot = self.spot();
+        if self.history.get(self.cursor) == Some(&spot) {
+            return;
+        }
+        if !self.history.is_empty() {
+            self.history.truncate(self.cursor + 1);
+        }
+        self.history.push(spot);
+        self.cursor = self.history.len() - 1;
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.cursor > 0
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.cursor + 1 < self.history.len()
+    }
+
+    pub fn back(&mut self) {
+        if self.can_go_back() {
+            self.cursor -= 1;
+            let spot = self.history[self.cursor].clone();
+            self.go(spot.place, spot.names);
+        }
+    }
+
+    pub fn forward(&mut self) {
+        if self.can_go_forward() {
+            self.cursor += 1;
+            let spot = self.history[self.cursor].clone();
+            self.go(spot.place, spot.names);
+        }
+    }
+
+    /// Walk to a place and then down through rows by name, loading as needed.
+    pub fn go(&mut self, place: NodeId, names: Vec<String>) {
+        self.place = place;
+        self.path.clear();
+        self.walk = Some(names.into());
+        self.drop_unwanted();
+        self.expand(place);
+        self.advance_walk();
+    }
+
+    /// Find a sidebar place by name.
+    pub fn place_named(&self, name: &str) -> Option<NodeId> {
+        self.sections
+            .iter()
+            .flat_map(|(_, ids)| ids.iter().copied())
+            .find(|&id| self.nodes[id].name.eq_ignore_ascii_case(name))
+    }
+
+    fn advance_walk(&mut self) {
+        loop {
+            let Some(name) = self.walk.as_ref().and_then(|w| w.front().cloned()) else {
+                if self.walk.is_some() {
+                    self.walk = None;
+                    if let Some(&last) = self.path.last() {
+                        if matches!(self.value(last).map(|v| &v.seen.value), Some(P::Big { .. })) {
+                            self.load_bytes(last);
+                        }
+                    }
+                }
+                return;
+            };
+            let at = self.selected();
+            match &self.nodes[at].kids {
+                Kids::Loaded { ids, .. } => {
+                    let found = ids
+                        .iter()
+                        .copied()
+                        .find(|&child| self.nodes[child].name == name);
+                    match found {
+                        Some(child) => {
+                            if let Some(walk) = &mut self.walk {
+                                walk.pop_front();
+                            }
+                            self.path.push(child);
+                            self.expand(child);
+                        }
+                        None => {
+                            // A live log fills in as things happen, so the
+                            // row may yet arrive.
+                            if !matches!(self.nodes[at].what, What::Events { live: Some(_), .. }) {
+                                self.walk = None;
+                            }
+                            return;
+                        }
+                    }
+                }
+                Kids::Unloaded => {
+                    self.expand(at);
+                    if matches!(self.nodes[at].kids, Kids::Unloaded) {
+                        self.walk = None;
+                    }
+                    return;
+                }
+                Kids::Loading => return,
+                Kids::Leaf | Kids::Failed(_) => {
+                    self.walk = None;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn is_source(&self, id: NodeId) -> bool {
+        match &self.nodes[id].what {
+            What::Apps | What::Root(_) | What::Events { .. } => true,
+            What::Value(v) => {
+                (v.depth == 0 && v.root.spec.family != Family::Event) || v.link.is_some()
+            }
+            _ => false,
+        }
+    }
+
+    /// Reload the nearest thing above the selection that came from its own
+    /// scry, and walk back to where we were. `types` also refetches the type.
+    pub fn refresh(&mut self, types: bool) {
+        if !self.online() {
+            return;
+        }
+        let chain: Vec<NodeId> = std::iter::once(self.place)
+            .chain(self.path.iter().copied())
+            .collect();
+        let at = chain
+            .iter()
+            .rposition(|&id| self.is_source(id))
+            .unwrap_or(0);
+        let source = chain[at];
+        // Restarting a log empties it, so there is nothing below it to return to.
+        let below = if matches!(self.nodes[source].what, What::Events { .. }) {
+            &[]
+        } else {
+            &chain[at + 1..]
+        };
+        let names = below
+            .iter()
+            .map(|&id| self.nodes[id].name.clone())
+            .collect();
+        self.path.truncate(at);
+        self.reset(source, types);
+        self.walk = Some(names);
+        self.drop_unwanted();
+        self.expand(source);
+        self.advance_walk();
+    }
+
+    fn reset(&mut self, id: NodeId, types: bool) {
+        self.prune(id);
+        let node = &mut self.nodes[id];
+        // Answers already on their way for this node are now stale.
+        node.gen += 1;
+        let mut forget = None;
+        match &mut node.what {
+            What::Value(v) if v.link.is_some() => {
+                forget = v.link.clone();
+                v.linked = None;
+            }
+            What::Value(v) if v.depth == 0 => {
+                let spec = v.root.spec.clone();
+                forget = Some(spec.clone());
+                node.what = What::Root(spec);
+            }
+            What::Root(spec) => forget = Some(spec.clone()),
+            What::Events { live, .. } => {
+                if let Some(alive) = live.take() {
+                    alive.store(false, Ordering::Relaxed);
+                }
+            }
+            _ => {}
+        }
+        node.kids = Kids::Unloaded;
+        if let (true, Some(spec)) = (types, forget) {
+            self.capes.remove(&(spec.host.clone(), spec.expr.clone()));
+        }
+        if self.flying.as_ref().is_some_and(|job| job.node == id) {
+            // Let the answer arrive and be ignored; the queue moves on after it.
+        }
+        self.queue
+            .retain(|job| job.node != id || matches!(job.kind, JobKind::Poke { .. }));
+    }
+
+    /// Evaluate a Hoon expression against an app's state and browse the result.
+    pub fn run_query(&mut self, app: NodeId, expr: &str) {
+        let expr = expr.trim();
+        if expr.is_empty() || !matches!(self.nodes[app].what, What::App { running: true, .. }) {
+            return;
+        }
+        let name: String = aura::one_line(expr).chars().take(60).collect();
+        let existing = self
+            .children(app)
+            .iter()
+            .copied()
+            .find(|&c| self.nodes[c].name == name);
+        let node = match existing {
+            Some(node) => {
+                self.reset(node, true);
+                node
+            }
+            None => {
+                let spec = Arc::new(RootSpec {
+                    host: self.nodes[app].name.clone(),
+                    expr: expr.to_string(),
+                    family: Family::Plain,
+                    fallback: None,
+                });
+                let node = self.alloc(Node {
+                    parent: Some(app),
+                    gen: 0,
+                    name,
+                    detail: "query".into(),
+                    icon: Icon::Query,
+                    what: What::Root(spec),
+                    kids: Kids::Unloaded,
+                });
+                if let Kids::Loaded { ids, .. } = &mut self.nodes[app].kids {
+                    ids.push(node);
+                }
+                node
+            }
+        };
+        if let Some(col) = self.path.iter().position(|&id| id == app) {
+            self.select(col + 1, node);
+        }
+    }
+
+    /// Carry out the action a node offers.
+    pub fn act(&mut self, id: NodeId) {
+        let Some(action) = self.value(id).and_then(|v| v.action.clone()) else {
+            return;
+        };
+        let (app, mark, body, done) = match action {
+            Action::KillThread(tid) => (
+                "spider",
+                "spider-stop",
+                json!({"tid": tid, "nice": false}),
+                format!("Killed thread {tid}"),
+            ),
+            Action::ClearCache(url) => (
+                "dbug",
+                "json",
+                json!({"clear-eyre-cache": {"url": url}}),
+                format!("Cleared the cache entry for {url}"),
+            ),
+        };
+        self.enqueue(
+            id,
+            JobKind::Poke { done },
+            Ok(Wire::Poke {
+                app: app.into(),
+                mark: mark.into(),
+                body,
+            }),
+        );
+    }
+
+    /// Stop or restart the event log of an app.
+    pub fn toggle_events(&mut self, id: NodeId) {
+        let What::Events { live, note, .. } = &mut self.nodes[id].what else {
+            return;
+        };
+        match live.take() {
+            Some(alive) => alive.store(false, Ordering::Relaxed),
+            None => {
+                *note = None;
+                self.prune(id);
+                self.nodes[id].gen += 1;
+                self.follow(id);
+            }
+        }
+    }
+
+    // ---- documentation ---------------------------------------------------
+
+    /// Where docs.urbit.org explains the selection, most specific first.
+    ///
+    /// Each node on the way down may name a topic of its own; the reader is
+    /// shown the deepest one the documentation really has.
+    pub fn topics(&self) -> Vec<Topic> {
+        let chain: Vec<NodeId> = std::iter::once(self.place)
+            .chain(self.path.iter().copied())
+            .collect();
+        let place = self.nodes[self.place].name.as_str();
+        let mut realm = Realm::Other;
+        let mut cause = None;
+        let mut levels: Vec<Vec<Topic>> = Vec::new();
+        for (i, &id) in chain.iter().enumerate() {
+            let node = &self.nodes[id];
+            let mut here = Vec::new();
+            if i == 0 {
+                (realm, here) = place_topics(place);
+            } else if matches!(self.nodes[chain[i - 1]].what, What::App { .. }) {
+                (realm, here) = match (&node.what, node.name.as_str()) {
+                    (What::Events { .. }, _) => {
+                        (Realm::Events, vec![Topic::section(GALL_TYPES, "formagent")])
+                    }
+                    (_, "State") => (
+                        Realm::State,
+                        vec![Topic::section(LIFECYCLE, "versioned-state-type")],
+                    ),
+                    (_, "Subscriptions") => (Realm::Subs, vec![Topic::page(SUBSCRIPTIONS)]),
+                    // Anything else under an app is the answer to a query.
+                    _ => (Realm::State, vec![Topic::page(DBUG)]),
+                };
+            } else if let What::App { .. } = node.what {
+                here.push(Topic::page(AGENT));
+            } else if let What::Value(value) = &node.what {
+                let face = value.face.as_deref();
+                if realm == Realm::Events {
+                    if value.depth == 0 {
+                        // The row is named for the arm that ran.
+                        cause = node
+                            .title()
+                            .split_whitespace()
+                            .nth(1)
+                            .map(|arm| format!("+{arm}"));
+                    }
+                    if let (true, Some(arm)) = (value.depth == 0 || face == Some("cause"), &cause) {
+                        here.push(Topic::section(GALL_TYPES, arm));
+                    }
+                }
+                if matches!(
+                    value.link.as_deref(),
+                    Some(RootSpec {
+                        family: Family::Yaki(_),
+                        ..
+                    })
+                ) {
+                    realm = Realm::Commit;
+                    here.push(Topic::section(CLAY_TYPES, "yaki"));
+                }
+                if let (Some(face), Some(types)) = (face, realm.types()) {
+                    match alias(realm, face) {
+                        Some(name) => here.push(Topic::section(types, name)),
+                        // By convention a field is named for its type.
+                        None if face.len() > 1 => here.push(Topic::section(types, face)),
+                        None => {}
+                    }
+                }
+                match (realm, i) {
+                    (Realm::Ames, 1) if place == "Peers" => {
+                        let known = value.render(16) == "%known";
+                        let state = if known { "peer-state" } else { "alien-agenda" };
+                        here.push(Topic::section(AMES_TYPES, state));
+                        here.push(Topic::section(AMES_TYPES, "ship-state"));
+                    }
+                    (Realm::Clay, 1) => here.push(Topic::section(CLAY_TYPES, "domo")),
+                    (Realm::Behn, 1) => here.push(Topic::section(BEHN_SCRY, "debugtimers")),
+                    _ => {}
+                }
+            }
+            levels.push(here);
+        }
+        let mut topics = Vec::new();
+        for topic in levels.into_iter().rev().flatten() {
+            if !topics.contains(&topic) {
+                topics.push(topic);
+            }
+        }
+        topics
+    }
+
+    // ---- description -----------------------------------------------------
+
+    pub fn status(&self, id: NodeId) -> String {
+        match &self.nodes[id].kids {
+            Kids::Loaded { ids, total, .. } => match total {
+                Some(total) if *total != ids.len() as u64 => {
+                    format!(
+                        "{} of {}",
+                        grouped(ids.len() as u64),
+                        plural(*total, "item")
+                    )
+                }
+                _ => plural(ids.len() as u64, "item"),
+            },
+            Kids::Loading => "Loading…".into(),
+            Kids::Failed(_) => "Could not load".into(),
+            _ => String::new(),
+        }
+    }
+
+    pub fn info(&self, id: NodeId) -> Info {
+        let node = &self.nodes[id];
+        let mut info = Info {
+            title: node.title().to_string(),
+            icon: Some(node.icon),
+            ..Info::default()
+        };
+        if let Kids::Failed(err) = &node.kids {
+            info.error = Some(err.clone());
+        }
+        match &node.what {
+            What::Apps => {
+                info.subtitle = "Gall agents".into();
+                info.rows.push(("Contains".into(), self.status(id)));
+            }
+            What::App { desk, running } => {
+                info.subtitle = if *running {
+                    "Agent".into()
+                } else {
+                    "Agent — suspended".into()
+                };
+                info.rows.push(("Desk".into(), format!("%{desk}")));
+                info.rows.push((
+                    "Status".into(),
+                    if *running {
+                        "Running".into()
+                    } else {
+                        "Suspended".into()
+                    },
+                ));
+                if *running {
+                    info.query_app = Some(node.name.clone());
+                }
+            }
+            What::Root(spec) => {
+                info.subtitle = "Not loaded yet".into();
+                info.rows.push(("Source".into(), source_line(spec)));
+            }
+            What::Events {
+                app,
+                live,
+                note,
+                feed,
+                seen,
+            } => {
+                info.subtitle = "Event log".into();
+                info.rows.push(("Agent".into(), format!("%{app}")));
+                info.rows.push((
+                    "Status".into(),
+                    if live.is_some() {
+                        "Listening".into()
+                    } else {
+                        "Stopped".into()
+                    },
+                ));
+                if let Some(feed) = feed {
+                    info.rows.push(("Path".into(), feed.spec.expr.clone()));
+                }
+                info.rows.push(("Events".into(), grouped(*seen)));
+                info.error = info.error.or_else(|| note.clone());
+            }
+            What::Value(value) => self.value_info(id, value, &mut info),
+            What::Gone => {}
+        }
+        info
+    }
+
+    fn value_info(&self, id: NodeId, outer: &ValueNode, info: &mut Info) {
+        let body = outer.body();
+        let cape = body.cape();
+        let aura_name = cape.aura(&body.seen);
+        info.subtitle = match body.kind {
+            Kind::Atom if !aura_name.is_empty() => format!("Atom @{aura_name}"),
+            Kind::Map => match body.count {
+                Some(n) => format!("Map — {}", plural(n, "entry")),
+                None => "Map".into(),
+            },
+            Kind::List | Kind::Set => match body.count {
+                Some(n) => format!("{} — {}", body.kind.label(), plural(n, "item")),
+                None => body.kind.label().into(),
+            },
+            Kind::Tuple => {
+                format!(
+                    "Tuple — {}",
+                    plural(cape.fields(&body.seen).len() as u64, "field")
+                )
+            }
+            kind => kind.label().into(),
+        };
+        if let Some((wine, key)) = &outer.key {
+            info.rows
+                .push(("Key".into(), render_key(outer.cape(), wine, key, 400)));
+        }
+        if outer.linked.is_some() || outer.link.is_some() {
+            info.rows.push(("Value".into(), outer.render(200)));
+        }
+        info.rows
+            .push(("Type".into(), cape.describe(&body.wine, 3)));
+        match &body.seen.value {
+            P::Atom(a) => {
+                info.rows
+                    .push(("Size".into(), byte_size(a.byte_len() as u64)));
+                if a.byte_len() <= 16 {
+                    let (dec, hex) = (aura::fmt("ud", a), aura::fmt("ux", a));
+                    let shown = body.render(200);
+                    if shown != dec {
+                        info.rows.push(("Decimal".into(), dec));
+                    }
+                    if shown != hex && !a.is_zero() {
+                        info.rows.push(("Hex".into(), hex));
+                    }
+                }
+            }
+            P::Big { size, .. } => info.rows.push(("Size".into(), byte_size(*size))),
+            _ => {}
+        }
+        let mut place = Vec::new();
+        let mut at = Some(id);
+        while let Some(node) = at {
+            place.push(self.nodes[node].title().to_string());
+            let is_root = self.value(node).is_some_and(|v| v.depth == 0);
+            at = if is_root {
+                None
+            } else {
+                self.nodes[node].parent
+            };
+        }
+        place.reverse();
+        info.rows.push(("Where".into(), place.join(" › ")));
+        info.rows
+            .push(("Source".into(), source_line(&body.root.spec)));
+
+        // Text gets shown as text; everything else the way Hoon would print it.
+        match (&body.seen.value, &body.blob) {
+            (P::Big { size, .. }, Some(blob)) if !blob.bytes.is_empty() => {
+                let texty = aura::is_text(aura_name) || aura::looks_like_text(&blob.bytes);
+                info.preview_is_text = texty;
+                info.preview = Some(if texty {
+                    String::from_utf8_lossy(&blob.bytes).into_owned()
+                } else {
+                    hexdump(&blob.bytes)
+                });
+                let have = blob.bytes.len() as u64;
+                if have < *size {
+                    info.more_bytes = Some(if blob.loading {
+                        "Loading…".into()
+                    } else {
+                        format!("Load more ({} of {})", byte_size(have), byte_size(*size))
+                    });
+                }
+            }
+            _ => match cape.text(&body.seen) {
+                Some((text, cut)) if body.kind != Kind::Path => {
+                    info.preview_is_text = true;
+                    info.preview = Some(if cut { format!("{text}…") } else { text });
+                }
+                _ => info.preview = Some(body.render(6_000)),
+            },
+        }
+        info.copy = info.preview.clone();
+        info.action = outer.action.clone();
+    }
+
+    /// The columns and inspector as plain text, for checking without a window.
+    pub fn dump(&self) -> String {
+        let mut out = String::new();
+        for col in 0..self.columns() {
+            let parent = self.column_parent(col);
+            out.push_str(&format!(
+                "── {} ({})\n",
+                self.nodes[parent].name,
+                self.status(parent)
+            ));
+            match &self.nodes[parent].kids {
+                Kids::Failed(err) => out.push_str(&format!("   ! {err}\n")),
+                Kids::Loaded { ids, more, .. } => {
+                    for &id in ids.iter().take(40) {
+                        let node = &self.nodes[id];
+                        let mark = if self.path.get(col) == Some(&id) {
+                            '>'
+                        } else {
+                            ' '
+                        };
+                        let arrow = if matches!(node.kids, Kids::Leaf) {
+                            ' '
+                        } else {
+                            '›'
+                        };
+                        out.push_str(&format!(
+                            " {mark} {:<28} {} {arrow}\n",
+                            node.name, node.detail
+                        ));
+                    }
+                    if ids.len() > 40 {
+                        out.push_str(&format!("   … {} more rows loaded\n", ids.len() - 40));
+                    }
+                    if more.is_some() {
+                        out.push_str("   [load more]\n");
+                    }
+                }
+                _ => {}
+            }
+        }
+        let info = self.info(self.selected());
+        out.push_str(&format!("══ {} — {}\n", info.title, info.subtitle));
+        for (key, value) in &info.rows {
+            out.push_str(&format!("   {key:<9} {value}\n"));
+        }
+        if let Some(preview) = &info.preview {
+            let short: String = preview.chars().take(600).collect();
+            out.push_str(&format!("   {short}\n"));
+        }
+        if let Some(err) = &info.error {
+            out.push_str(&format!("   ! {err}\n"));
+        }
+        if let Some(cost) = &self.last {
+            out.push_str(&format!(
+                "   last request: {} ms, {} B out, {} B in; {} requests so far\n",
+                cost.millis, cost.sent, cost.received, self.requests
+            ));
+        }
+        out
+    }
+}
+
+fn source_line(spec: &RootSpec) -> String {
+    let expr = aura::one_line(&spec.expr);
+    let expr = expr.strip_prefix("=>  +  ").unwrap_or(&expr);
+    match (spec.host.as_str(), expr) {
+        (host, path) if spec.family == Family::Event => format!("{path} on %{host}"),
+        (host, "-") => format!("state of %{host}"),
+        (HOST, expr) => expr.to_string(),
+        (host, expr) => format!("{expr} (against %{host})"),
+    }
+}
+
+fn hexdump(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for (i, row) in bytes.chunks(16).enumerate() {
+        out.push_str(&format!("{:06x}  ", i * 16));
+        for byte in row {
+            out.push_str(&format!("{byte:02x} "));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// A row for one node of a map or set.
+fn tree_seed(
+    node: &Arc<Wine>,
+    entry: &Option<(Arc<Wine>, Arc<Wine>)>,
+    axis: Axis,
+    item: P,
+) -> Option<Seed> {
+    match entry {
+        Some((key_wine, value_wine)) => {
+            let (key, value) = item.pair()?;
+            Some(Seed {
+                step: Step::Ax(axis.head().tail()),
+                wine: value_wine.clone(),
+                p: value.clone(),
+                count: None,
+                face: None,
+                key: Some((key_wine.clone(), key.clone())),
+                index: None,
+            })
+        }
+        None => Some(Seed {
+            step: Step::Ax(axis.head()),
+            wine: node.clone(),
+            p: item,
+            count: None,
+            face: None,
+            key: None,
+            index: None,
+        }),
+    }
+}
+
+/// Whether a field's type alone says it is a list or a tree worth counting.
+fn static_count(cape: &Cape, wine: &Wine) -> Count {
+    let mut wine = wine;
+    for _ in 0..16 {
+        match wine {
+            Wine::Face(_, w) | Wine::Name(w) => wine = w,
+            Wine::Stop(n) => match cape.stops.get(n) {
+                Some(w) => wine = w,
+                None => return Count::None,
+            },
+            Wine::List(_) | Wine::Wall | Wine::Wool => return Count::List,
+            Wine::Tree(_) => return Count::Tree,
+            _ => return Count::None,
+        }
+    }
+    Count::None
+}
+
+fn label(value: &ValueNode, index: Option<u64>) -> (String, String) {
+    let clip = |text: String, limit: usize| -> String {
+        if text.chars().count() <= limit {
+            text
+        } else {
+            let mut short: String = text.chars().take(limit).collect();
+            short.push('…');
+            short
+        }
+    };
+    if let Some((wine, key)) = &value.key {
+        return (
+            clip(render_key(value.cape(), wine, key, 120), 120),
+            value.summary(),
+        );
+    }
+    if let Some(index) = index {
+        // A thread is known by its name, not by where it sits in the list.
+        if value.root.spec.family == Family::Threads && value.depth == 1 {
+            return (value.render(160), String::new());
+        }
+        return (index.to_string(), value.summary());
+    }
+    if let Some(face) = &value.face {
+        return (face.clone(), value.summary());
+    }
+    if value.kind.is_container() {
+        let sketch = clip(value.cape().describe(&value.seen.wine, 2), 40);
+        (sketch, value.summary())
+    } else {
+        (clip(value.render(120), 120), String::new())
+    }
+}
+
+/// A map key on one line, without the face its type may give it.
+fn render_key(cape: &Cape, wine: &Arc<Wine>, key: &P, limit: usize) -> String {
+    let seen = cape.see(wine, key);
+    if seen.axis.is_root() {
+        cape.render(&seen.wine, &seen.value, limit)
+    } else {
+        cape.render(wine, key, limit)
+    }
+}
+
+fn icon_for(value: &ValueNode) -> Icon {
+    if value.link.is_some() {
+        return Icon::Link;
+    }
+    if matches!(value.action, Some(Action::KillThread(_))) {
+        return Icon::Threads;
+    }
+    match value.kind {
+        Kind::Tuple | Kind::Cell => Icon::Folder,
+        Kind::List => Icon::List,
+        Kind::Map => Icon::Map,
+        Kind::Set => Icon::Set,
+        Kind::Text | Kind::Path => Icon::Text,
+        Kind::Atom if aura::is_text(value.cape().aura(&value.seen)) => Icon::Text,
+        _ => Icon::Doc,
+    }
+}
+
+/// Attach the links and actions that a root's family gives its values.
+fn apply_rules(value: &mut ValueNode, parent_face: Option<&str>) {
+    let system = |family: Family, expr: String| {
+        Some(Arc::new(RootSpec {
+            host: HOST.into(),
+            expr,
+            family,
+            fallback: None,
+        }))
+    };
+    let key_atom = match &value.key {
+        Some((_, P::Atom(atom))) => Some(atom.clone()),
+        _ => None,
+    };
+    let family = value.root.spec.family.clone();
+    match family {
+        Family::Threads if value.depth == 1 => {
+            let tid = value.seen.value.items().last().and_then(|p| match p {
+                P::Atom(a) => Some(a.text()),
+                _ => None,
+            });
+            value.action = tid.map(Action::KillThread);
+        }
+        Family::Peers | Family::Chums if value.depth == 1 => {
+            if let Some(ship) = key_atom {
+                let (mold, path) = if family == Family::Peers {
+                    ("ship-state:ames", "peers")
+                } else {
+                    ("chum-state:ames", "chums")
+                };
+                let path = format!("/{path}/{}", aura::patp(&ship));
+                value.link = system(Family::Plain, probe::scry(mold, "ax", "%$", &path));
+            }
+        }
+        Family::Desks => {
+            if value.depth == 1 {
+                value.tag = key_atom.map(|desk| Arc::from(desk.text()));
+            } else if parent_face == Some("hit") {
+                link_commit(value, value.tag.clone());
+            }
+        }
+        Family::Yaki(desk) => {
+            if parent_face == Some("p") || (value.depth == 1 && value.face.as_deref() == Some("r"))
+            {
+                link_commit(value, Some(Arc::from(desk)));
+            }
+        }
+        Family::Cache if value.depth == 1 => {
+            value.action = key_atom.map(|url| Action::ClearCache(url.text()));
+        }
+        _ => {}
+    }
+}
+
+/// Let a commit hash open the commit it names.
+fn link_commit(value: &mut ValueNode, desk: Option<Arc<str>>) {
+    let (Some(desk), P::Atom(tako)) = (desk, &value.seen.value) else {
+        return;
+    };
+    if !desk
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return;
+    }
+    let path = format!("/yaki/(scot %uv {})", aura::fmt("uv", tako));
+    value.link = Some(Arc::new(RootSpec {
+        host: HOST.into(),
+        expr: probe::scry("yaki:clay", "cs", &format!("%{desk}"), &path),
+        family: Family::Yaki(desk.to_string()),
+        fallback: None,
+    }));
+}
+
+// Pages of docs.urbit.org.
+const GALL: &str = "urbit-os/kernel/gall";
+const GALL_TYPES: &str = "urbit-os/kernel/gall/data-types";
+const AGENT: &str = "build-on-urbit/app-school/2-agent";
+const LIFECYCLE: &str = "build-on-urbit/app-school/4-lifecycle";
+const SUBSCRIPTIONS: &str = "build-on-urbit/app-school/8-subscriptions";
+const DBUG: &str = "build-on-urbit/userspace/examples/dbug";
+const THREADS: &str = "urbit-os/base/threads";
+const AMES: &str = "urbit-os/kernel/ames";
+const AMES_TYPES: &str = "urbit-os/kernel/ames/data-types";
+const BEHN: &str = "urbit-os/kernel/behn";
+const BEHN_SCRY: &str = "urbit-os/kernel/behn/scry";
+const CLAY: &str = "urbit-os/kernel/clay";
+const CLAY_TYPES: &str = "urbit-os/kernel/clay/data-types";
+const EYRE: &str = "urbit-os/kernel/eyre";
+const EYRE_TYPES: &str = "urbit-os/kernel/eyre/data-types";
+
+/// Which part of the system a value belongs to, for finding its documentation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Realm {
+    Other,
+    /// An agent's own state: its fields are the agent's business, not the kernel's.
+    State,
+    Subs,
+    Events,
+    Ames,
+    Behn,
+    Clay,
+    Commit,
+    Eyre,
+    Channels,
+}
+
+impl Realm {
+    /// The page that documents the types found here.
+    fn types(self) -> Option<&'static str> {
+        match self {
+            Realm::Subs | Realm::Events => Some(GALL_TYPES),
+            Realm::Ames => Some(AMES_TYPES),
+            Realm::Clay | Realm::Commit => Some(CLAY_TYPES),
+            Realm::Eyre | Realm::Channels => Some(EYRE_TYPES),
+            Realm::Other | Realm::State | Realm::Behn => None,
+        }
+    }
+}
+
+fn place_topics(place: &str) -> (Realm, Vec<Topic>) {
+    let eyre = |realm, section| {
+        (
+            realm,
+            vec![Topic::section(EYRE_TYPES, section), Topic::page(EYRE)],
+        )
+    };
+    match place {
+        "Apps" => (Realm::Other, vec![Topic::page(GALL)]),
+        "Threads" => (Realm::Other, vec![Topic::page(THREADS)]),
+        "Peers" | "Chums" => (Realm::Ames, vec![Topic::page(AMES)]),
+        "Timers" => (Realm::Behn, vec![Topic::page(BEHN)]),
+        "Desks" => (Realm::Clay, vec![Topic::page(CLAY)]),
+        "Bindings" => eyre(Realm::Eyre, "binding"),
+        "Cache" => eyre(Realm::Eyre, "cache-entry"),
+        "Connections" => eyre(Realm::Eyre, "outstanding-connection"),
+        "Authentication" => eyre(Realm::Eyre, "authentication-state"),
+        "Channels" => eyre(Realm::Channels, "channel-state"),
+        _ => (Realm::Other, Vec::new()),
+    }
+}
+
+/// The documented type behind a field whose name is not that type's name.
+fn alias(realm: Realm, face: &str) -> Option<&'static str> {
+    Some(match (realm, face) {
+        (Realm::Subs, "outgoing") => "boat",
+        (Realm::Subs, "incoming") => "bitt",
+        (Realm::Events, "effects") => "cardagent",
+        (Realm::Events, "sign") => "signagent",
+        (Realm::Events, "act" | "now" | "src" | "sap") => "bowl",
+        (Realm::Ames, "snd") => "message-pump-state",
+        (Realm::Ames, "rcv") => "message-sink-state",
+        (Realm::Ames, "keens") => "keen-state",
+        (Realm::Ames, "route") => "lane",
+        (Realm::Ames, "metrics") => "pump-metrics",
+        (Realm::Ames, "live") => "live-packet",
+        (Realm::Commit, "q") => "lobe",
+        (Realm::Commit, "p" | "r") => "tako",
+        (Realm::Channels, "session") => "channel",
+        (Realm::Channels, "events") => "channel-event",
+        (Realm::Channels, "heartbeat" | "state") => "timer",
+        (Realm::Eyre | Realm::Channels, "sessions") => "session",
+        (Realm::Eyre, "val") => "cache-entry",
+        (Realm::Eyre | Realm::Channels, "request") => "requesthttp",
+        (Realm::Eyre, "response-header") => "response-headerhttp",
+        (Realm::Eyre, "simple-payload") => "simple-payloadhttp",
+        (Realm::Eyre, "headers") => "header-listhttp",
+        (Realm::Eyre, "method") => "methodhttp",
+        _ => return None,
+    })
+}
+
+/// Where an agent's subscriptions are read from.
+fn subscriptions(app: &str) -> Arc<RootSpec> {
+    let peek = |mold: &str, path: &str| probe::peek(mold, "gx", &format!("%{app}"), path);
+    let spec = |expr: String, fallback| RootSpec {
+        host: HOST.into(),
+        expr: format!("=>  +  {expr}"),
+        family: Family::Plain,
+        fallback,
+    };
+    // An agent wrapped with `lib/negotiate` outside `lib/dbug` answers for the
+    // two halves separately, and not for the pair.
+    let halves = format!(
+        "[outgoing={} incoming={}]",
+        peek("boat:gall", "/dbug/wex/noun"),
+        peek("bitt:gall", "/dbug/sup/noun")
+    );
+    let pair = peek(
+        "[outgoing=boat:gall incoming=bitt:gall]",
+        "/dbug/subscriptions/noun",
+    );
+    Arc::new(spec(pair, Some(Arc::new(spec(halves, None)))))
+}
+
+/// How an event reads as a row: what the agent was asked to do, and with what.
+fn event_label(value: &ValueNode) -> (String, String) {
+    let cape = value.cape();
+    let field = |seen: &Seen, f: &Field| cape.see(&f.wine, &seen.value.at(&f.axis));
+    let fields = cape.fields(&value.seen);
+    let named = |name: &str| {
+        fields
+            .iter()
+            .find(|f| f.name.as_deref() == Some(name))
+            .map(|f| field(&value.seen, f))
+    };
+    // A plain event is the cause itself; `event-plus` wraps it in a record.
+    let cause = named("cause");
+    let cause = cause.as_ref().unwrap_or(&value.seen);
+    let mut parts = cape
+        .fields(cause)
+        .iter()
+        .map(|f| {
+            let seen = field(cause, f);
+            cape.render(&seen.wine, &seen.value, 60)
+        })
+        .collect::<Vec<_>>()
+        .into_iter();
+    let Some(name) = parts.next() else {
+        return (value.render(60), String::new());
+    };
+    let mut detail: Vec<String> = parts.filter(|part| part != "~").collect();
+    if let Some(n) = named("effects")
+        .map(|seen| seen.value.items().len() as u64)
+        .filter(|&n| n > 0)
+    {
+        detail.push(format!("→ {}", plural(n, "effect")));
+    }
+    (name.trim_start_matches('%').to_string(), detail.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_read_like_finder() {
+        assert_eq!(grouped(1_234_567), "1,234,567");
+        assert_eq!(plural(1, "entry"), "1 entry");
+        assert_eq!(plural(2_000, "entry"), "2,000 entries");
+        assert_eq!(plural(0, "item"), "0 items");
+    }
+
+    #[test]
+    fn events_are_labelled_by_cause() {
+        let label = |cape: Cape, noun: Noun| {
+            let spec = RootSpec {
+                host: "chat".into(),
+                expr: "/verb".into(),
+                family: Family::Event,
+                fallback: None,
+            };
+            let root = Arc::new(RootInfo {
+                spec: Arc::new(spec),
+                cape: Arc::new(cape),
+            });
+            let top = root.cape.top.clone();
+            event_label(&ValueNode::new(
+                root,
+                Vec::new(),
+                top,
+                P::whole(&noun),
+                None,
+            ))
+        };
+        let poke = |tail: Noun| Noun::cell(Noun::cord("on-poke"), tail);
+        let (name, detail) = label(verb::event(), poke(Noun::cord("chat-action")));
+        assert_eq!(
+            (name.as_str(), detail.as_str()),
+            ("on-poke", "%chat-action")
+        );
+
+        let cause = poke(Noun::cell(
+            Noun::cord("chat-action"),
+            Noun::from_u64(0xbeef),
+        ));
+        let effect = Noun::list_of([Noun::cord("kick"), Noun::from_u64(0)]);
+        let effects = Noun::list_of([effect.clone(), effect]);
+        let plus = Noun::list_of([
+            Noun::from_u64(7),
+            Noun::from_u64(1),
+            Noun::from_u64(0),
+            Noun::from_u64(0),
+            cause,
+        ]);
+        let plus = crate::ship::splice(plus, effects);
+        let (name, detail) = label(verb::event_plus(), plus);
+        assert_eq!(
+            (name.as_str(), detail.as_str()),
+            ("on-poke", "%chat-action 0xbeef → 2 effects")
+        );
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "ship-inspector"
+version = "0.1.0"
+edition = "2021"
+description = "Finder-style native inspector for a running Urbit ship"
+license = "MIT"
+publish = false
+
+[dependencies]
+eframe = "0.38.0"
+png = "0.18.1"
+serde_json = "1.0.157"
+ureq = "3.6.0"
+
+[profile.release]
+opt-level = 2
+debug = 1
