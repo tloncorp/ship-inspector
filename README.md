@@ -1,3 +1,5 @@
+<img src="assets/icon.png" width="128" height="128" alt="The Ship Inspector icon: a magnifying glass over a ship on a map">
+
 # Ship Inspector
 
 A native desktop inspector for a running Urbit ship. It covers what the `%dbug`
