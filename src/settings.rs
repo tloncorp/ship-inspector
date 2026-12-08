@@ -6,6 +6,41 @@ use serde_json::{json, Value};
 
 pub const OPENROUTER: &str = "https://openrouter.ai/api/v1";
 pub const DEFAULT_MODEL: &str = "anthropic/claude-fable-5.2";
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Provider {
+    #[default]
+    OpenRouter,
+    Codex,
+    Claude,
+    Antigravity,
+}
+
+impl Provider {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "OpenRouter",
+            Self::Codex => "OpenAI (Codex)",
+            Self::Claude => "Claude Code",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "openrouter",
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Antigravity => "antigravity",
+        }
+    }
+    fn from_id(id: &str) -> Self {
+        match id {
+            "codex" => Self::Codex,
+            "claude" => Self::Claude,
+            "antigravity" => Self::Antigravity,
+            _ => Self::OpenRouter,
+        }
+    }
+}
 const KEY_VARIABLE: &str = "OPENROUTER_API_KEY";
 /// How every OpenRouter key begins.
 pub const KEY_START: &str = "sk-or-";
@@ -28,6 +63,7 @@ pub fn key_in(text: &str) -> String {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
+    pub provider: Provider,
     /// The OpenRouter key as saved; empty when none is.
     pub key: String,
     pub model: String,
@@ -39,6 +75,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
+            provider: Provider::OpenRouter,
             key: String::new(),
             model: DEFAULT_MODEL.to_string(),
             base: None,
@@ -80,6 +117,7 @@ impl Settings {
                 .map(str::to_string)
         };
         Settings {
+            provider: Provider::from_id(&field("provider").unwrap_or_default()),
             key: key_in(&field("openrouter_key").unwrap_or_default()),
             model: field("model").unwrap_or_else(|| DEFAULT_MODEL.to_string()),
             base: field("base_url"),
@@ -87,7 +125,7 @@ impl Settings {
     }
 
     fn write(&self) -> String {
-        let mut value = json!({ "openrouter_key": self.key, "model": self.model });
+        let mut value = json!({ "provider": self.provider.id(), "openrouter_key": self.key, "model": self.model });
         if let Some(base) = &self.base {
             value["base_url"] = json!(base);
         }
@@ -120,6 +158,9 @@ impl Settings {
 
     /// The key to use: the saved one, or else the one in the environment.
     pub fn api_key(&self) -> Option<String> {
+        if self.provider != Provider::OpenRouter {
+            return Some(String::new());
+        }
         let saved = self.key.trim();
         if !saved.is_empty() {
             return Some(saved.to_string());
@@ -142,21 +183,10 @@ impl Settings {
     /// key of the wrong shape with "Missing Authentication header", which
     /// says nothing of what is wrong.
     pub fn misshapen(&self, key: &str) -> bool {
-        self.base.is_none() && !key.is_empty() && !key.starts_with(KEY_START)
-    }
-
-    /// The path as shown to the user, with their home folder shortened.
-    pub fn shown_path() -> String {
-        let Some(path) = Settings::path() else {
-            return "nowhere: no settings folder was found".into();
-        };
-        let text = path.display().to_string();
-        match std::env::var("HOME") {
-            Ok(home) if !home.is_empty() && text.starts_with(&home) => {
-                format!("~{}", &text[home.len()..])
-            }
-            _ => text,
-        }
+        self.provider == Provider::OpenRouter
+            && self.base.is_none()
+            && !key.is_empty()
+            && !key.starts_with(KEY_START)
     }
 }
 
@@ -167,6 +197,7 @@ mod tests {
     #[test]
     fn settings_survive_a_round_trip() {
         let settings = Settings {
+            provider: Provider::Claude,
             key: "sk-or-test".into(),
             model: "some/model".into(),
             base: Some("http://localhost:1/v1".into()),

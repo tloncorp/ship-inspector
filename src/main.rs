@@ -221,8 +221,7 @@ fn dump(options: &Options) -> Result<(), String> {
 fn ask(model: &Model, login: chat::Login, questions: &[String]) -> Result<(), String> {
     let settings = Settings::load();
     let key = settings.api_key().ok_or(
-        "--ask needs an OpenRouter key: set one in the window's settings, or in \
-         $OPENROUTER_API_KEY",
+        "--ask needs an OpenRouter key: set one in the window's settings, or in $OPENROUTER_API_KEY",
     )?;
     let ship = match &model.conn {
         Conn::Online { name, .. } => format!("~{name}"),
@@ -234,6 +233,7 @@ fn ask(model: &Model, login: chat::Login, questions: &[String]) -> Result<(), St
     for (id, text) in questions.iter().enumerate() {
         assistant.ask(chat::Ask {
             id: id as u64,
+            provider: settings.provider,
             key: key.clone(),
             base: settings.base().to_string(),
             model: settings.model.clone(),
@@ -242,7 +242,7 @@ fn ask(model: &Model, login: chat::Login, questions: &[String]) -> Result<(), St
             login: login.clone(),
             stop: Arc::new(AtomicBool::new(false)),
         });
-        println!("── {} answers: {text}", settings.model);
+        println!("── {} answers: {text}", settings.provider.name());
         loop {
             match assistant.wait(Duration::from_secs(600)) {
                 Some((_, chat::Event::Text(text))) => {

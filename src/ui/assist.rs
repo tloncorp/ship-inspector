@@ -6,7 +6,7 @@ use eframe::egui::{KeyboardShortcut, Layout, Modifiers};
 
 use super::*;
 use crate::chat::{self, Assistant, Conversation, Event, Offer};
-use crate::settings::{key_in, Settings, DEFAULT_MODEL};
+use crate::settings::{key_in, Provider, Settings, DEFAULT_MODEL};
 
 /// How much of the documentation for the selection goes with a question, in
 /// characters.
@@ -54,6 +54,7 @@ enum Offers {
 
 /// The settings as they are being edited.
 struct Dialog {
+    provider: Provider,
     key: String,
     model: String,
     /// The model has been typed in, so the list shows what matches it.
@@ -194,6 +195,9 @@ impl Chat {
 
     /// Whether to offer the model the ship to read.
     fn tools(&self) -> bool {
+        if self.settings.provider != Provider::OpenRouter {
+            return false;
+        }
         let model = &self.settings.model;
         if self.blind.as_ref() == Some(model) {
             return false;
@@ -319,6 +323,7 @@ impl App {
         chat.asked += 1;
         chat.assistant.ask(chat::Ask {
             id: chat.asked,
+            provider: chat.settings.provider,
             key,
             base: chat.settings.base().to_string(),
             model: chat.settings.model.clone(),
@@ -366,12 +371,15 @@ impl App {
     pub(super) fn open_settings(&mut self, ctx: &egui::Context) {
         let chat = &mut self.chat;
         chat.dialog = Some(Dialog {
+            provider: chat.settings.provider,
             key: chat.settings.key.clone(),
             model: chat.settings.model.clone(),
             searching: false,
             reveal: true,
         });
-        if matches!(chat.offers, Offers::Unasked | Offers::Failed(_)) {
+        if chat.settings.provider == Provider::OpenRouter
+            && matches!(chat.offers, Offers::Unasked | Offers::Failed(_))
+        {
             let (tx, rx) = channel();
             let (base, wake) = (chat.settings.base().to_string(), ctx.clone());
             std::thread::spawn(move || {
@@ -513,7 +521,7 @@ impl App {
                     note(ui, INTRO);
                     ui.add_space(10.0);
                     if !ready {
-                        note(ui, "To begin, add an OpenRouter key.");
+                        note(ui, "Choose an assistant provider in settings.");
                         ui.add_space(2.0);
                         let button =
                             egui::Button::new(RichText::new("Set Up…").color(pal.on_accent))
@@ -755,6 +763,17 @@ impl App {
         else {
             return;
         };
+        if dialog.provider == Provider::OpenRouter
+            && matches!(offers, Offers::Unasked | Offers::Failed(_))
+        {
+            let (tx, rx) = channel();
+            let (base, wake) = (settings.base().to_string(), ctx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(chat::models(&base));
+                wake.request_repaint();
+            });
+            *offers = Offers::Loading(rx);
+        }
         if let Offers::Loading(list) = offers {
             match list.try_recv() {
                 Ok(Ok(list)) => *offers = Offers::Ready(list),
@@ -786,13 +805,18 @@ impl App {
                         .size(16.0)
                         .color(pal.text),
                 );
-                note(
-                    ui,
-                    "Questions are answered by a model reached through OpenRouter.",
-                    pal.dim,
-                );
+                caption(ui, "Provider");
+                egui::ComboBox::from_id_salt("assistant-provider")
+                    .selected_text(dialog.provider.name())
+                    .show_ui(ui, |ui| {
+                        for provider in [Provider::OpenRouter, Provider::Codex, Provider::Claude, Provider::Antigravity] {
+                            ui.selectable_value(&mut dialog.provider, provider, provider.name());
+                        }
+                    });
+                note(ui, "Subscription options use a signed in local CLI.", pal.dim);
                 ui.add_space(8.0);
 
+                if dialog.provider == Provider::OpenRouter {
                 caption(ui, "OpenRouter key");
                 ui.add(
                     egui::TextEdit::singleline(&mut dialog.key)
@@ -841,17 +865,18 @@ impl App {
                     "Prices are dollars for a million tokens, in / out.",
                     pal.faint,
                 );
+                } else {
+                    note(ui, "The CLI can answer from the selected ship data, but cannot look up other parts of the ship. Sign in to the chosen CLI first.", pal.dim);
+                }
                 ui.add_space(6.0);
 
                 note(
                     ui,
-                    &format!(
-                        "Your questions, what is selected and what the model reads of the ship go \
-                         to OpenRouter and to whoever serves the model. Ames keys and login \
-                         sessions are left out; anything else on the screen is not. The key is \
-                         kept in {}, which only you can read.",
-                        Settings::shown_path()
-                    ),
+                    if dialog.provider == Provider::OpenRouter {
+                        "Your questions and selected ship data go to OpenRouter and its model provider. Known keys and login sessions are withheld; other selected data is sent."
+                    } else {
+                        "Your questions and selected ship data go through the selected CLI to its model provider. Known keys and login sessions are withheld; other selected data is sent."
+                    },
                     pal.dim,
                 );
                 ui.add_space(8.0);
@@ -975,11 +1000,13 @@ impl App {
             "" => DEFAULT_MODEL.to_string(),
             model => model.to_string(),
         };
-        if model != self.chat.settings.model {
+        if model != self.chat.settings.model || dialog.provider != self.chat.settings.provider {
             self.chat.stop();
             self.chat.talk.hand_over();
+            self.chat.blind = None;
         }
         self.chat.settings.key = key_in(&dialog.key);
+        self.chat.settings.provider = dialog.provider;
         self.chat.settings.model = model;
         if let Err(err) = self.chat.settings.save() {
             let text = format!("The settings could not be saved: {err}");
