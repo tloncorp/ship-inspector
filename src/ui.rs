@@ -1181,6 +1181,11 @@ impl App {
                         .truncate(count.saturating_sub(1).min(self.model.path.len()));
                 }
                 for col in 0..count {
+                    // A click in an earlier column has just shortened the
+                    // path, and the columns past it are gone.
+                    if col >= self.model.columns() {
+                        break;
+                    }
                     let rect = Rect::from_min_size(
                         outer.min + vec2(col as f32 * (width + 1.0), 0.0),
                         vec2(width, height),
