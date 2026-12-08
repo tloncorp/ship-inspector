@@ -3,6 +3,7 @@
 mod aura;
 mod chat;
 mod docs;
+mod fonts;
 mod icons;
 mod model;
 mod noun;

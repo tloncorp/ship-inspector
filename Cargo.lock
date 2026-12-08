@@ -2988,8 +2988,10 @@ name = "ship-inspector"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "fontique",
  "png",
  "serde_json",
+ "skrifa",
  "ureq",
 ]
 

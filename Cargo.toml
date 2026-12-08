@@ -8,8 +8,12 @@ publish = false
 
 [dependencies]
 eframe = "0.38.0"
+# What eframe finds missing glyphs with; the same version and features.
+fontique = { version = "0.13.0", default-features = false, features = ["system", "fontconfig-dlopen"] }
 png = "0.18.1"
 serde_json = "1.0.157"
+# The font reader egui itself uses, to check a font before egui is given it.
+skrifa = "0.49.0"
 ureq = "3.6.0"
 
 [profile.release]

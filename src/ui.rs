@@ -15,7 +15,7 @@ use eframe::egui::{
 use crate::docs::{self, Block, Docs, Span, Style, Topic, View};
 use crate::icons::{self, Glyph, Ink};
 use crate::model::{Conn, Icon, Info, Kids, Model, NodeId, What};
-use crate::{Act, Options};
+use crate::{fonts, Act, Options};
 
 mod assist;
 
@@ -179,10 +179,18 @@ pub fn run(options: Options) -> Result<(), String> {
         viewport,
         ..Default::default()
     };
+    // Looked up while the window is being made.
+    let fonts = std::thread::spawn(fonts::system);
     eframe::run_native(
         "Ship Inspector",
         native,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, options)))),
+        Box::new(move |cc| {
+            // Without them the fonts egui carries are still there.
+            for font in fonts.join().unwrap_or_default() {
+                cc.egui_ctx.add_font(font);
+            }
+            Ok(Box::new(App::new(cc, options)))
+        }),
     )
     .map_err(|err| err.to_string())
 }
@@ -561,7 +569,7 @@ impl App {
                 let galley = Self::line(ui, &[(title.as_str(), pal.text)], 13.5, width);
                 let size = vec2(width, galley.size().y + 4.0);
                 let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-                // The bundled font has one weight; see the toolbar's title.
+                // The font is loaded in one weight; see the toolbar's title.
                 let at = rect.min + vec2(0.0, 4.0);
                 ui.painter().galley(at, galley.clone(), pal.text);
                 ui.painter().galley(at + vec2(0.5, 0.0), galley, pal.text);
@@ -1153,7 +1161,7 @@ impl App {
             right - x - 40.0,
         );
         let y = mid - title.size().y / 2.0;
-        // The bundled font has one weight; a half-pixel double strike reads as semibold.
+        // The font is loaded in one weight; a half-pixel double strike reads as semibold.
         ui.painter()
             .galley(pos2(x + 6.0, y), title.clone(), pal.text);
         ui.painter().galley(pos2(x + 6.5, y), title, pal.text);
