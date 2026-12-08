@@ -7,7 +7,7 @@ opening a large piece of state does not stall the ship. A panel under the
 columns shows what [docs.urbit.org](https://docs.urbit.org) says about the part
 of the system you have selected.
 
-![Columns, inspector and documentation on a peer's Ames state](screenshot.png)
+![Columns, inspector and documentation on a peer's Ames state](screenshots/peer.png)
 
 Written in Rust with [egui](https://github.com/emilk/egui). It talks to the
 ship over Eyre only; nothing needs installing on the ship.
@@ -44,6 +44,10 @@ Values are shown by type: tuples by field name, maps by key, lists by index,
 atoms by aura. The inspector gives the type, size, where the value sits, and a
 preview you can copy.
 
+![The state of %chat in the dark theme](screenshots/app-state.png)
+
+*An agent's state. Each column is one level of the noun.*
+
 Keys: arrows move through rows and columns, ⌘R reloads (⇧⌘R also refetches the
 type), ⌘F filters the last column, ⌘[ and ⌘] go back and forward, ⌘I toggles
 the inspector, ⌘D toggles the documentation, ⌘↩ runs a query. On Linux and
@@ -74,6 +78,11 @@ in those pages, are requested: nothing about the ship or what you select on it
 is sent. While the panel is closed no request is made at all, and `--no-docs`
 starts with it closed. Text in the panel cannot be selected.
 
+![A verb event selected in the live event log](screenshots/events.png)
+
+*The live event log of `%contacts`, with the inspector hidden. The panel shows
+the arm that handled the selected event.*
+
 ## Why it does not lock up the ship
 
 The stock dashboard asks `%dbug` to pretty-print a whole value and send it as
@@ -96,6 +105,11 @@ program that returns one bounded piece:
   `sell`.
 - **One request in flight.** Requests for columns you have left are dropped
   before they are sent.
+
+![A Clay commit on the %base desk](screenshots/commit.png)
+
+*A commit on `%base`. The 540 entries of `q` are counted on the ship, then
+fetched 120 at a time once opened.*
 
 Costs that remain:
 
