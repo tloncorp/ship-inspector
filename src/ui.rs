@@ -933,6 +933,10 @@ impl App {
                     rect.top(),
                     Stroke::new(1.0, pal.separator),
                 );
+                let button = Rect::from_center_size(
+                    pos2(rect.right() - 20.0, rect.center().y),
+                    vec2(22.0, 22.0),
+                );
                 if let Conn::Online { name, base } = &self.model.conn {
                     let left = rect.left() + 18.0;
                     ui.painter().circle_filled(
@@ -940,7 +944,7 @@ impl App {
                         4.0,
                         pal.ink.green,
                     );
-                    let width = rect.width() - 44.0;
+                    let width = button.left() - 4.0 - (left + 12.0);
                     let title = Self::line(ui, &[(&format!("~{name}"), pal.text)], 13.0, width);
                     ui.painter()
                         .galley(pos2(left + 12.0, rect.center().y - 15.0), title, pal.text);
@@ -949,10 +953,6 @@ impl App {
                     ui.painter()
                         .galley(pos2(left + 12.0, rect.center().y + 1.0), sub, pal.dim);
                 }
-                let button = Rect::from_center_size(
-                    pos2(rect.right() - 20.0, rect.center().y),
-                    vec2(22.0, 22.0),
-                );
                 let response = ui.interact(button, ui.scope_id().with("eject"), Sense::click());
                 let color = if response.hovered() {
                     pal.text
@@ -1083,10 +1083,11 @@ impl App {
             pos2(search.left() + 26.0, search.top() + 1.0),
             pos2(search.right() - 22.0, search.bottom() - 1.0),
         );
+        // The padding goes in the frame: a field with a frame of its own
+        // takes no margin.
         let edit = egui::TextEdit::singleline(&mut self.filter)
             .hint_text("Filter")
-            .frame(Frame::NONE)
-            .margin(Margin::symmetric(0, 4))
+            .frame(Frame::NONE.inner_margin(Margin::symmetric(0, 4)))
             .desired_width(edit_rect.width());
         let response = ui.put(edit_rect, edit);
         if std::mem::take(&mut self.focus_search) {

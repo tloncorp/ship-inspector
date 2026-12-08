@@ -684,11 +684,14 @@ impl App {
             field.show(ui, |ui| {
                 let full = ui.available_rect_before_wrap();
                 ui.set_min_width(full.width());
+                // Never shorter than the button that sits in it.
+                ui.set_min_height(26.0);
                 let width = full.width() - 32.0;
+                // The padding goes in the frame: a field with a frame of its
+                // own takes no margin.
                 let edit = egui::TextEdit::multiline(&mut self.chat.input)
-                    .hint_text("Ask about what is selected")
-                    .frame(Frame::NONE)
-                    .margin(Margin::symmetric(0, 5))
+                    .hint_text("Ask about this…")
+                    .frame(Frame::NONE.inner_margin(Margin::symmetric(0, 5)))
                     .desired_rows(1)
                     .desired_width(width)
                     // Return sends; with Shift it starts a new line.

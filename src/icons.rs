@@ -305,21 +305,24 @@ pub fn glyph(painter: &Painter, glyph: Glyph, rect: Rect, color: Color32) {
             line(&[(6.0, 4.5), (11.5, 4.5), (11.5, 10.0)]);
         }
         Glyph::Refresh => {
-            let center = g.at(8.0, 8.0);
-            let radius = 5.2 * g.unit;
-            let points: Vec<Pos2> = (0..=20)
-                .map(|i| {
-                    let angle = (-60.0 + 300.0 * i as f32 / 20.0).to_radians();
-                    center + vec2(angle.cos(), angle.sin()) * radius
-                })
+            // A clockwise arc from the right round to the top, and a head
+            // whose base straddles the arc's end and whose tip is on the
+            // circle further round, so it lies along the arc.
+            let center = g.at(8.0, 8.6);
+            let spot = |degrees: f32, radius: f32| {
+                let angle = degrees.to_radians();
+                center + vec2(angle.cos(), angle.sin()) * radius * g.unit
+            };
+            let (from, to, radius) = (15.0, 275.0, 5.0);
+            let points: Vec<Pos2> = (0..=26)
+                .map(|i| spot(from + (to - from) * i as f32 / 26.0, radius))
                 .collect();
-            let tip = points[0];
             painter.add(Shape::line(points, pen));
             painter.add(Shape::convex_polygon(
                 vec![
-                    tip + vec2(-3.2, -1.2) * g.unit,
-                    tip + vec2(1.4, -3.0) * g.unit,
-                    tip + vec2(1.2, 2.0) * g.unit,
+                    spot(to, radius + 2.7),
+                    spot(to + 42.0, radius),
+                    spot(to, radius - 2.7),
                 ],
                 color,
                 Stroke::NONE,
@@ -345,13 +348,25 @@ pub fn glyph(painter: &Painter, glyph: Glyph, rect: Rect, color: Color32) {
             painter.line_segment([g.at(10.2, 5.8), g.at(5.8, 10.2)], cross);
         }
         Glyph::Chat => {
-            painter.rect_stroke(
-                g.rect(1.5, 2.5, 13.0, 9.0),
-                g.radius(2.8),
-                pen,
-                StrokeKind::Inside,
-            );
-            line(&[(5.0, 11.0), (5.0, 14.0), (8.4, 11.0)]);
+            // One outline, so the tail opens out of the bubble.
+            let (left, top, right, bottom, round) = (2.0, 2.6, 14.0, 10.8, 2.6);
+            let corners = [
+                (left + round, top + round),
+                (right - round, top + round),
+                (right - round, bottom - round),
+                (left + round, bottom - round),
+            ];
+            let mut points = Vec::new();
+            for (turn, (x, y)) in corners.into_iter().enumerate() {
+                if turn == 3 {
+                    points.extend([g.at(8.6, bottom), g.at(5.4, 13.6), g.at(5.4, bottom)]);
+                }
+                for step in 0..=6 {
+                    let angle = (180.0 + 90.0 * turn as f32 + 15.0 * step as f32).to_radians();
+                    points.push(g.at(x + round * angle.cos(), y + round * angle.sin()));
+                }
+            }
+            painter.add(Shape::closed_line(points, pen));
         }
         Glyph::Settings => {
             for (y, knob) in [(4.0, 10.5), (8.0, 5.5), (12.0, 9.5)] {
