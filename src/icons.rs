@@ -1,8 +1,10 @@
 //! Icons, drawn rather than shipped: each is laid out on a 16-unit grid and
-//! scales to whatever rectangle it is given.
+//! scales to whatever rectangle it is given. The app's own icon is the one
+//! picture.
 
 use eframe::egui::{
-    pos2, vec2, Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind,
+    vec2, Color32, ColorImage, CornerRadius, IconData, Painter, Pos2, Rect, Shape, Stroke,
+    StrokeKind,
 };
 
 use crate::model::Icon;
@@ -394,27 +396,91 @@ pub fn glyph(painter: &Painter, glyph: Glyph, rect: Rect, color: Color32) {
     }
 }
 
-/// The ship glyph on the connect sheet: a disk with a sail.
-pub fn emblem(painter: &Painter, rect: Rect, color: Color32) {
-    let center = rect.center();
-    let radius = rect.width().min(rect.height()) / 2.0;
-    painter.circle_filled(center, radius, color);
-    let unit = radius / 8.0;
-    let at = |x: f32, y: f32| pos2(center.x + x * unit, center.y + y * unit);
-    let white = Color32::WHITE;
-    painter.add(Shape::convex_polygon(
-        vec![at(-0.6, -4.6), at(-0.6, 1.4), at(-4.2, 1.4)],
-        white,
-        Stroke::NONE,
-    ));
-    painter.add(Shape::convex_polygon(
-        vec![at(0.6, -3.4), at(3.8, 1.4), at(0.6, 1.4)],
-        white,
-        Stroke::NONE,
-    ));
-    painter.add(Shape::convex_polygon(
-        vec![at(-4.6, 2.6), at(4.6, 2.6), at(3.0, 4.6), at(-3.0, 4.6)],
-        white,
-        Stroke::NONE,
-    ));
+/// The app's icon, a square PNG.
+const ICON: &[u8] = include_bytes!("../assets/icon.png");
+
+/// The icon as RGBA with its alpha apart, and how many pixels it is across.
+fn icon() -> (usize, Vec<u8>) {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(ICON))
+        .read_info()
+        .expect("the icon is a PNG");
+    let size = reader.output_buffer_size().expect("the icon is small");
+    let mut pixels = vec![0; size];
+    let frame = reader.next_frame(&mut pixels).expect("the icon is a PNG");
+    pixels.truncate(frame.buffer_size());
+    (frame.width as usize, pixels)
+}
+
+/// The icon for the window and, on a Mac, the Dock.
+pub fn window() -> IconData {
+    let (across, pixels) = icon();
+    // The Dock draws a picture to its edges, and the icons beside it keep
+    // a margin of about a tenth.
+    let margin = if cfg!(target_os = "macos") {
+        across * 3 / 32
+    } else {
+        0
+    };
+    let side = across + 2 * margin;
+    let mut rgba = vec![0; side * side * 4];
+    for (row, line) in pixels.chunks_exact(across * 4).enumerate() {
+        let start = ((row + margin) * side + margin) * 4;
+        rgba[start..start + line.len()].copy_from_slice(line);
+    }
+    IconData {
+        rgba,
+        width: side as u32,
+        height: side as u32,
+    }
+}
+
+/// The icon to draw `pixels` across. The renderer keeps no smaller copies
+/// of a texture, and one drawn at a fraction of its size shimmers, so it is
+/// halved here for as long as it stays at least that big.
+pub fn emblem(pixels: usize) -> ColorImage {
+    let (mut across, rgba) = icon();
+    let mut image: Vec<Color32> = rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&[r, g, b, a]| Color32::from_rgba_unmultiplied(r, g, b, a))
+        .collect();
+    while across % 2 == 0 && across / 2 >= pixels {
+        let half = across / 2;
+        image = (0..half * half)
+            .map(|at| {
+                let first = (at / half) * 2 * across + (at % half) * 2;
+                let mut sum = [0u32; 4];
+                for pixel in [first, first + 1, first + across, first + across + 1] {
+                    for (sum, part) in sum.iter_mut().zip(image[pixel].to_array()) {
+                        *sum += u32::from(part);
+                    }
+                }
+                let [r, g, b, a] = sum.map(|sum| ((sum + 2) / 4) as u8);
+                Color32::from_rgba_premultiplied(r, g, b, a)
+            })
+            .collect();
+        across = half;
+    }
+    ColorImage::new([across, across], image)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_icon_reads_and_halves() {
+        let (across, pixels) = icon();
+        assert_eq!(pixels.len(), across * across * 4);
+        assert_eq!(across, 512);
+        assert_eq!(emblem(96).resolution(), [128, 128]);
+        assert_eq!(emblem(192).resolution(), [256, 256]);
+        assert_eq!(emblem(4000).resolution(), [512, 512]);
+        let window = window();
+        assert_eq!(
+            window.rgba.len(),
+            (window.width * window.height * 4) as usize
+        );
+    }
 }

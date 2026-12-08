@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Key, Margin,
-    Panel, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder,
+    Panel, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextureOptions, Ui, UiBuilder,
+    Vec2,
 };
 
 use crate::docs::{self, Block, Docs, Span, Style, Topic, View};
@@ -160,6 +161,8 @@ pub struct App {
     docs_at: Vec<NodeId>,
     docs_busy: bool,
     chat: assist::Chat,
+    /// The icon on the connect sheet, and how many pixels across it was made.
+    emblem: Option<(usize, egui::TextureHandle)>,
 }
 
 pub fn run(options: Options) -> Result<(), String> {
@@ -167,6 +170,7 @@ pub fn run(options: Options) -> Result<(), String> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Ship Inspector")
         .with_app_id("ship-inspector")
+        .with_icon(icons::window())
         .with_inner_size([width, height])
         .with_min_inner_size([760.0, 420.0]);
     if MAC {
@@ -303,6 +307,7 @@ impl App {
             docs_at: Vec::new(),
             docs_busy: false,
             chat,
+            emblem: None,
         }
     }
 
@@ -837,10 +842,27 @@ impl App {
 
     // ---- connect sheet ---------------------------------------------------
 
+    /// The app's icon for drawing `points` across on this screen.
+    fn emblem(&mut self, ctx: &egui::Context, points: f32) -> egui::TextureId {
+        let pixels = (points * ctx.pixels_per_point()).round() as usize;
+        match &self.emblem {
+            Some((made, texture)) if *made == pixels => texture.id(),
+            _ => {
+                let texture =
+                    ctx.load_texture("emblem", icons::emblem(pixels), TextureOptions::LINEAR);
+                let id = texture.id();
+                self.emblem = Some((pixels, texture));
+                id
+            }
+        }
+    }
+
     fn connect_sheet(&mut self, ui: &mut Ui) {
+        const EMBLEM: f32 = 96.0;
         let pal = self.pal;
+        let emblem = self.emblem(ui.ctx(), EMBLEM);
         ui.painter().rect_filled(ui.max_rect(), 0.0, pal.sidebar);
-        let card = Rect::from_center_size(ui.max_rect().center(), vec2(380.0, 400.0));
+        let card = Rect::from_center_size(ui.max_rect().center(), vec2(380.0, 420.0));
         ui.painter().rect_filled(
             card.translate(vec2(0.0, 3.0)).expand(2.0),
             14.0,
@@ -856,11 +878,12 @@ impl App {
         let connecting = matches!(self.model.conn, Conn::Connecting);
         let mut go = false;
         ui.scope_builder(
-            UiBuilder::new().max_rect(card.shrink2(vec2(36.0, 30.0))),
+            UiBuilder::new().max_rect(card.shrink2(vec2(36.0, 28.0))),
             |ui| {
                 ui.vertical_centered(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
-                    icons::emblem(ui.painter(), rect, pal.accent);
+                    let (rect, _) = ui.allocate_exact_size(Vec2::splat(EMBLEM), Sense::hover());
+                    let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                    ui.painter().image(emblem, rect, whole, Color32::WHITE);
                     ui.add_space(10.0);
                     ui.label(RichText::new("Ship Inspector").size(20.0).color(pal.text));
                     ui.label(
