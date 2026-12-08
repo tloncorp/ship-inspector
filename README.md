@@ -100,8 +100,8 @@ out of it. With no key saved, `$OPENROUTER_API_KEY` is used. The model is
 ![The assistant answering a question about a peer](screenshots/assistant.png)
 
 *A question about the selected peer, with the inspector hidden. The model read
-another peer's `qos` before answering: what it read is listed above the answer,
-and what the answer cost under it.*
+the list of peers and another peer's `qos` before answering: what it read is
+listed above the answer, and what the answer cost under it.*
 
 Return sends a question and ⇧Return starts a new line. The button in the
 question field stops an answer part-way by hanging up on the model. Under each
