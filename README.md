@@ -89,10 +89,12 @@ the arm that handled the selected event.*
 ## Assistant
 
 The speech-bubble button in the toolbar, or ⌘L, opens a panel on the right
-where you can ask about the ship in plain language. A model reached through
-[OpenRouter](https://openrouter.ai) answers. The sliders button in the panel's
-header, or ⌘, opens the settings: your OpenRouter key, and the model, picked
-from OpenRouter's list or typed in. The key can be pasted as it sits in a shell
+where you can ask about the ship in plain language. The sliders button in the
+panel's header, or ⌘, opens the settings. Choose [OpenRouter](https://openrouter.ai)
+with an API key, or a signed-in local Codex, Claude Code, or Antigravity CLI.
+OpenRouter supports model selection and the `look` tool. The subscription CLIs
+answer from the current selection and conversation, without `look`. The
+OpenRouter key can be pasted as it sits in a shell
 profile, quotes and `export OPENROUTER_API_KEY=` included: the key is picked
 out of it. With no key saved, `$OPENROUTER_API_KEY` is used. The model is
 `anthropic/claude-fable-5.2` until you choose another.
@@ -140,9 +142,11 @@ made. Changing the model keeps the questions and answers and drops the lookups.
 ### What leaves your computer
 
 Nothing, until you ask something. Then the question, the selection, the
-documentation excerpt and whatever the model looks up go to OpenRouter, and on
-to whoever serves the model. Opening the settings fetches OpenRouter's public
-list of models; no key is sent for that.
+documentation excerpt and, with OpenRouter, whatever the model looks up go to
+the chosen provider. Subscription CLIs receive the question, selection, and
+conversation through their existing local sign-in. The app does not pass them
+the ship login. Opening OpenRouter settings fetches its public model list;
+no key is sent for that.
 
 A short list of secrets is taken out of what is sent:
 
@@ -165,13 +169,13 @@ leads to docs.urbit.org; any other is shown as text, with its address.
 
 ### Settings file
 
-The key and model are kept in `settings.json`, readable only by you, in
+The provider, OpenRouter key, and model are kept in `settings.json`, readable only by you, in
 `~/.config/ship-inspector/` (`$XDG_CONFIG_HOME` if set), in
 `~/Library/Application Support/ship-inspector/` on macOS, or in
 `%APPDATA%\ship-inspector\` on Windows:
 
 ```json
-{ "openrouter_key": "sk-or-…", "model": "anthropic/claude-fable-5.2" }
+{ "provider": "openrouter", "openrouter_key": "sk-or-…", "model": "anthropic/claude-fable-5.2" }
 ```
 
 A `base_url` there points the assistant at another service that speaks the same
