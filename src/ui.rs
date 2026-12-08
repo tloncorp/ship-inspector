@@ -15,12 +15,15 @@ use eframe::egui::{
 use crate::docs::{self, Block, Docs, Span, Style, Topic, View};
 use crate::icons::{self, Glyph, Ink};
 use crate::model::{Conn, Icon, Info, Kids, Model, NodeId, What};
-use crate::Options;
+use crate::{Act, Options};
+
+mod assist;
 
 const ROW: f32 = 24.0;
 const SIDE_ROW: f32 = 28.0;
 const DOCS_BAR: f32 = 26.0;
 const MAC: bool = cfg!(target_os = "macos");
+const TOOLBAR: f32 = if MAC { 52.0 } else { 46.0 };
 
 #[derive(Clone, Copy)]
 struct Palette {
@@ -120,10 +123,12 @@ struct Shot {
     calm: u32,
     requested: bool,
     done: Arc<AtomicBool>,
-    /// Points still to be clicked before the picture is taken.
-    clicks: VecDeque<egui::Pos2>,
-    /// The pointer events of the click under way, fed in one a frame.
+    /// What is still to be done to the window before the picture is taken.
+    acts: VecDeque<Act>,
+    /// The events of the click or typing under way, fed in one a frame.
     feed: VecDeque<egui::Event>,
+    /// Whether to go on while the assistant is still answering.
+    impatient: bool,
 }
 
 pub struct App {
@@ -154,6 +159,7 @@ pub struct App {
     /// The place and path the panel last described.
     docs_at: Vec<NodeId>,
     docs_busy: bool,
+    chat: assist::Chat,
 }
 
 pub fn run(options: Options) -> Result<(), String> {
@@ -253,6 +259,7 @@ impl App {
         if !code.is_empty() {
             model.connect(&url, &code, options.insecure);
         }
+        let chat = assist::Chat::new(&ctx, &options);
         App {
             model,
             pal: Palette::of(false),
@@ -278,14 +285,16 @@ impl App {
                 calm: 0,
                 requested: false,
                 done: Arc::new(AtomicBool::new(false)),
-                clicks: options.clicks.iter().map(|&(x, y)| pos2(x, y)).collect(),
+                acts: options.acts.iter().cloned().collect(),
                 feed: VecDeque::new(),
+                impatient: options.impatient,
             }),
             docs,
             docs_open: !options.no_docs,
             docs_pin: None,
             docs_at: Vec::new(),
             docs_busy: false,
+            chat,
         }
     }
 
@@ -365,20 +374,11 @@ impl App {
                 page,
                 section,
                 topic,
-            } => {
-                let shown = &page.sections[*section];
-                let anchor = shown.id.as_ref().map(|id| format!("#{id}"));
-                (
-                    page.title.clone(),
-                    (*section != 0).then(|| shown.title.clone()),
-                    format!(
-                        "{}/{}{}",
-                        docs::SITE,
-                        topic.page,
-                        anchor.unwrap_or_default()
-                    ),
-                )
-            }
+            } => (
+                page.title.clone(),
+                (*section != 0).then(|| page.sections[*section].title.clone()),
+                Self::docs_url(page, *section, topic),
+            ),
             _ => (String::new(), None, docs::SITE.to_string()),
         };
 
@@ -483,18 +483,9 @@ impl App {
                             Frame::new().inner_margin(margin).show(ui, |ui| {
                                 ui.set_max_width(ui.available_width().min(780.0));
                                 ui.spacing_mut().item_spacing = vec2(0.0, 8.0);
-                                let mut listing = false;
-                                for block in &page.sections[*section].blocks {
-                                    // The rows of one list sit closer than
-                                    // paragraphs do.
-                                    let item = matches!(block, Block::Item(..));
-                                    if item && listing {
-                                        ui.add_space(-5.0);
-                                    }
-                                    listing = item;
-                                    if let Some(href) = Self::docs_block(ui, block, pal) {
-                                        followed = Some((topic.page.clone(), href));
-                                    }
+                                let blocks = &page.sections[*section].blocks;
+                                if let Some(href) = Self::docs_blocks(ui, blocks, pal) {
+                                    followed = Some((topic.page.clone(), href));
                                 }
                             });
                         });
@@ -539,9 +530,43 @@ impl App {
         }
     }
 
+    /// Where on the site a section of a page is.
+    fn docs_url(page: &docs::Page, section: usize, topic: &Topic) -> String {
+        let anchor = page.sections[section].id.as_ref();
+        let anchor = anchor.map(|id| format!("#{id}")).unwrap_or_default();
+        format!("{}/{}{anchor}", docs::SITE, topic.page)
+    }
+
+    /// Draw blocks one under another. Gives back a link if one was clicked.
+    fn docs_blocks(ui: &mut Ui, blocks: &[Block], pal: Palette) -> Option<String> {
+        let mut clicked = None;
+        let mut listing = false;
+        for block in blocks {
+            // The rows of one list sit closer than paragraphs do.
+            let item = matches!(block, Block::Item(..));
+            if item && listing {
+                ui.add_space(-5.0);
+            }
+            listing = item;
+            clicked = Self::docs_block(ui, block, pal).or(clicked);
+        }
+        clicked
+    }
+
     /// Draw one block of a page. Gives back a link if one was clicked.
     fn docs_block(ui: &mut Ui, block: &Block, pal: Palette) -> Option<String> {
         match block {
+            Block::Head(title) => {
+                let width = ui.available_width();
+                let galley = Self::line(ui, &[(title.as_str(), pal.text)], 13.5, width);
+                let size = vec2(width, galley.size().y + 4.0);
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                // The bundled font has one weight; see the toolbar's title.
+                let at = rect.min + vec2(0.0, 4.0);
+                ui.painter().galley(at, galley.clone(), pal.text);
+                ui.painter().galley(at + vec2(0.5, 0.0), galley, pal.text);
+                None
+            }
             Block::Text(spans) => Self::docs_text(ui, spans, 0.0, pal),
             Block::Item(depth, spans) => {
                 let indent = 18.0 + 16.0 * *depth as f32;
@@ -669,6 +694,12 @@ impl App {
         if command && pressed(Key::D) {
             self.docs_open = !self.docs_open;
         }
+        if command && pressed(Key::L) {
+            self.chat.toggle();
+        }
+        if command && pressed(Key::Comma) {
+            self.open_settings(ctx);
+        }
         if typing || command {
             return;
         }
@@ -739,7 +770,11 @@ impl App {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(60));
-        if self.model.busy() || self.pending_go.is_some() || self.docs_busy || !shot.feed.is_empty()
+        if self.model.busy()
+            || self.pending_go.is_some()
+            || self.docs_busy
+            || self.chat.busy(shot.impatient)
+            || !shot.feed.is_empty()
         {
             shot.calm = 0;
             return;
@@ -753,15 +788,29 @@ impl App {
         if shot.calm <= 12 || waited < shot.wait {
             return;
         }
-        if let Some(pos) = shot.clicks.pop_front() {
-            let button = |pressed| egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
+        if let Some(act) = shot.acts.pop_front() {
+            shot.feed = match act {
+                Act::Click(x, y) => {
+                    let pos = pos2(x, y);
+                    let button = |pressed| egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    VecDeque::from([egui::Event::PointerMoved(pos), button(true), button(false)])
+                }
+                Act::Type(text) => {
+                    let enter = |pressed| egui::Event::Key {
+                        key: Key::Enter,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    VecDeque::from([egui::Event::Text(text), enter(true), enter(false)])
+                }
             };
-            shot.feed =
-                VecDeque::from([egui::Event::PointerMoved(pos), button(true), button(false)]);
             shot.calm = 0;
             return;
         }
@@ -1012,7 +1061,7 @@ impl App {
         }
         x += 30.0;
 
-        // Right to left: search, inspector, refresh.
+        // Right to left: search, assistant, inspector, refresh.
         let search = Rect::from_min_max(
             pos2(rect.right() - 206.0, mid - 13.0),
             pos2(rect.right() - 14.0, mid + 13.0),
@@ -1058,6 +1107,16 @@ impl App {
             }
         }
         let mut right = search.left() - 24.0;
+        if self.icon_button(
+            ui,
+            square(right),
+            Glyph::Chat,
+            true,
+            "Show or hide the assistant",
+        ) {
+            self.chat.toggle();
+        }
+        right -= 32.0;
         if self.icon_button(
             ui,
             square(right),
@@ -1692,13 +1751,16 @@ impl App {
 
 impl eframe::App for App {
     fn on_exit(&mut self) {
+        self.chat.clear();
         self.model.shutdown();
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
-        if let Some(event) = self.shot.as_mut().and_then(|shot| shot.feed.pop_front()) {
-            raw.events.push(event);
-        }
+        let Some(shot) = &mut self.shot else { return };
+        // Nothing gives a window focus where there is no display to see it
+        // on, and a field in a window without it takes no keys.
+        raw.focused = true;
+        raw.events.extend(shot.feed.pop_front());
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -1707,6 +1769,8 @@ impl eframe::App for App {
         self.pal = Palette::of(ui.visuals().dark_mode);
         let pal = self.pal;
         if !self.model.online() {
+            // A conversation is about one ship, and ends with the connection.
+            self.chat.clear();
             self.connect_sheet(ui);
             self.screenshot(&ctx);
             return;
@@ -1718,7 +1782,10 @@ impl eframe::App for App {
                 self.reveal = true;
             }
         }
-        self.keys(&ctx);
+        self.chat_tick(&ctx);
+        if !self.chat.in_settings() {
+            self.keys(&ctx);
+        }
         if self.seen_path != self.model.path {
             self.seen_path = self.model.path.clone();
             self.reveal = true;
@@ -1730,8 +1797,15 @@ impl eframe::App for App {
             .size_range(150.0..=300.0)
             .frame(plain(pal.sidebar))
             .show(ui, |ui| self.sidebar(ui));
+        if self.chat.open {
+            Panel::right("assistant")
+                .default_size(340.0)
+                .size_range(280.0..=560.0)
+                .frame(plain(pal.window))
+                .show(ui, |ui| self.chat_panel(ui));
+        }
         Panel::top("toolbar")
-            .exact_size(if MAC { 52.0 } else { 46.0 })
+            .exact_size(TOOLBAR)
             .frame(plain(pal.toolbar))
             .show_separator_line(false)
             .show(ui, |ui| self.toolbar(ui));
@@ -1768,6 +1842,7 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(plain(pal.window))
             .show(ui, |ui| self.columns(ui));
+        self.settings_dialog(&ctx);
         self.toasts(&ctx);
         self.screenshot(&ctx);
     }

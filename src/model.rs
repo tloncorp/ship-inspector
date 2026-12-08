@@ -796,6 +796,12 @@ impl Model {
         matches!(self.conn, Conn::Online { .. })
     }
 
+    /// Drop everything read so far, so that what is read next is current.
+    /// The types already learned are kept.
+    pub fn forget(&mut self) {
+        self.build_places();
+    }
+
     pub fn disconnect(&mut self) {
         self.conn = Conn::Offline(None);
         self.build_places();
@@ -2372,6 +2378,79 @@ impl Model {
         }
         info.copy = info.preview.clone();
         info.action = outer.action.clone();
+    }
+
+    /// The selection as text for the assistant: where it is, the rows around
+    /// it and what the inspector says. A name ends at the tab that follows
+    /// it. `rows` bounds each listing and `preview` the selected value.
+    pub fn brief(&self, rows: usize, preview: usize) -> String {
+        let mut out = format!("Location: {}\n", self.location().join(" › "));
+        for col in 0..self.columns() {
+            let parent = self.column_parent(col);
+            let chosen = self.path.get(col).copied();
+            out.push_str(&format!(
+                "[{}] {}",
+                self.nodes[parent].title(),
+                self.status(parent)
+            ));
+            // Only the column the selection is in, and the one under it, are
+            // worth their length.
+            if col + 1 < self.path.len() {
+                if let Some(chosen) = chosen {
+                    out.push_str(&format!("; selected: {}", self.nodes[chosen].title()));
+                }
+                out.push('\n');
+                continue;
+            }
+            out.push('\n');
+            match &self.nodes[parent].kids {
+                Kids::Failed(err) => out.push_str(&format!("  ! {err}\n")),
+                Kids::Loaded { ids, more, .. } => {
+                    // Keep the selected row in sight however long the list.
+                    let at = chosen.and_then(|id| ids.iter().position(|&row| row == id));
+                    let from = at.map_or(0, |at| at.saturating_sub(rows / 2));
+                    let from = from.min(ids.len().saturating_sub(rows));
+                    if from > 0 {
+                        out.push_str(&format!("  … {from} rows before these\n"));
+                    }
+                    for &id in ids.iter().skip(from).take(rows) {
+                        let node = &self.nodes[id];
+                        let mark = if chosen == Some(id) { '>' } else { ' ' };
+                        out.push_str(&format!("{mark} {}\t{}\n", node.title(), node.detail));
+                    }
+                    let after = ids.len().saturating_sub(from + rows);
+                    if after > 0 {
+                        out.push_str(&format!("  … {after} more rows loaded\n"));
+                    }
+                    if more.is_some() {
+                        out.push_str("  … more rows on the ship, not loaded\n");
+                    }
+                }
+                _ => {}
+            }
+        }
+        let info = self.info(self.selected());
+        out.push_str(&format!("Selected: {} ({})\n", info.title, info.subtitle));
+        for (key, value) in &info.rows {
+            out.push_str(&format!("  {key}: {value}\n"));
+        }
+        if let Some(value) = &info.preview {
+            let short: String = value.chars().take(preview).collect();
+            let cut = if short.len() < value.len() { "…" } else { "" };
+            out.push_str(&format!("  Value: {short}{cut}\n"));
+        }
+        if let Some(err) = &info.error {
+            out.push_str(&format!("  ! {err}\n"));
+        }
+        out
+    }
+
+    /// The names of the place and of each selected row under it.
+    pub fn location(&self) -> Vec<String> {
+        std::iter::once(self.place)
+            .chain(self.path.iter().copied())
+            .map(|id| self.nodes[id].title().to_string())
+            .collect()
     }
 
     /// The columns and inspector as plain text, for checking without a window.

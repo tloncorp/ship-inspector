@@ -415,6 +415,12 @@ pub fn da(atom: &Atom) -> Option<String> {
     Some(out)
 }
 
+/// The `@da` of a time given in seconds since 1970.
+pub fn da_unix(secs: u64) -> String {
+    let date = (secs as u128 + UNIX_EPOCH_SECS as u128) << 64;
+    da(&Atom(date.to_le_bytes().to_vec())).unwrap_or_default()
+}
+
 /// `@dr`: a span of time.
 pub fn dr(atom: &Atom) -> Option<String> {
     let v = atom.as_u128()?;

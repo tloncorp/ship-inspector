@@ -83,6 +83,8 @@ pub struct Span {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Block {
+    /// A heading inside running text. Pages are cut at theirs instead.
+    Head(String),
     Text(Vec<Span>),
     /// A list item, with how deeply it is nested.
     Item(usize, Vec<Span>),
@@ -96,6 +98,52 @@ pub struct Section {
     pub blocks: Vec<Block>,
 }
 
+impl Section {
+    /// The section as bare text, up to about `limit` characters.
+    pub fn plain(&self, limit: usize) -> String {
+        let mut out = String::new();
+        for block in &self.blocks {
+            if out.chars().count() >= limit {
+                out.push_str("…\n");
+                break;
+            }
+            let spans = match block {
+                Block::Head(title) => {
+                    out.push_str(title);
+                    out.push('\n');
+                    continue;
+                }
+                Block::Code(code) => {
+                    out.push_str(code);
+                    out.push('\n');
+                    continue;
+                }
+                Block::Text(spans) => spans,
+                Block::Item(_, spans) => {
+                    out.push_str("- ");
+                    spans
+                }
+            };
+            out.extend(spans.iter().map(|span| span.text.as_str()));
+            out.push('\n');
+        }
+        out
+    }
+}
+
+/// Markdown that is not a page of the site, such as an answer, as one run of
+/// blocks.
+pub fn blocks(markdown: &str) -> Vec<Block> {
+    let mut out = Vec::new();
+    for section in Page::read(markdown, false).sections {
+        if !section.title.is_empty() {
+            out.push(Block::Head(section.title));
+        }
+        out.extend(section.blocks);
+    }
+    out
+}
+
 /// A page, cut at its headings. The first section is the introduction.
 #[derive(Debug)]
 pub struct Page {
@@ -105,10 +153,15 @@ pub struct Page {
 
 impl Page {
     pub fn parse(markdown: &str) -> Page {
+        Page::read(markdown, true)
+    }
+
+    /// `site` is whether this is a page of the site, with its trappings.
+    fn read(markdown: &str, site: bool) -> Page {
         // The site wraps each page in notes addressed to programs reading it.
         let body = match markdown.find("\n# Agent Instructions") {
-            Some(end) => &markdown[..end],
-            None => markdown,
+            Some(end) if site => &markdown[..end],
+            _ => markdown,
         };
         let mut sections = vec![Section {
             id: None,
@@ -118,8 +171,8 @@ impl Page {
         let mut text = String::new();
         let mut item: Option<(usize, String)> = None;
         let mut code: Option<String> = None;
-        let mut preamble = true;
-        let mut titled = false;
+        let mut preamble = site;
+        let mut titled = !site;
 
         fn flush(sections: &mut [Section], text: &mut String, item: &mut Option<(usize, String)>) {
             let blocks = &mut sections.last_mut().expect("never empty").blocks;
@@ -149,6 +202,11 @@ impl Page {
                 continue;
             }
             preamble = false;
+            // A quotation is shown as the text it quotes.
+            let trimmed = trimmed
+                .strip_prefix('>')
+                .map(str::trim_start)
+                .unwrap_or(trimmed);
             if trimmed.starts_with("```") {
                 flush(&mut sections, &mut text, &mut item);
                 code = Some(String::new());
@@ -222,11 +280,16 @@ impl Page {
             }
         }
         flush(&mut sections, &mut text, &mut item);
+        if let Some(open) = code {
+            // Still being written, as an answer is while it arrives.
+            let blocks = &mut sections.last_mut().expect("never empty").blocks;
+            blocks.push(Block::Code(open.trim_end().to_string()));
+        }
 
         // The first paragraph is the page's one-line description for search
         // engines; when the page goes on to introduce itself, it is noise.
         let intro = &mut sections[0].blocks;
-        if intro.len() > 1 && matches!(intro[0], Block::Text(_)) {
+        if site && intro.len() > 1 && matches!(intro[0], Block::Text(_)) {
             intro.remove(0);
         }
         let title = sections[0].title.clone();
@@ -482,6 +545,19 @@ impl Docs {
             Some(err) => View::Failed(err),
             None => View::Nothing,
         }
+    }
+
+    /// What `look` would show, but only from pages already fetched: this
+    /// never asks the site for anything.
+    pub fn peek(&self, topics: &[Topic]) -> Option<(Arc<Page>, usize, Topic)> {
+        topics
+            .iter()
+            .find_map(|topic| match self.pages.get(&topic.page) {
+                Some(Fetched::Ready(page)) => page
+                    .locate(topic.section.as_deref())
+                    .map(|section| (page.clone(), section, topic.clone())),
+                _ => None,
+            })
     }
 
     /// Forget failures, so the next look tries those pages again.

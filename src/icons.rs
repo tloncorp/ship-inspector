@@ -272,6 +272,15 @@ pub enum Glyph {
     Inspector,
     Search,
     Clear,
+    /// A speech bubble: the assistant.
+    Chat,
+    /// Sliders: settings.
+    Settings,
+    /// A pencil over a sheet: start a new conversation.
+    Compose,
+    /// An arrow pointing up: send.
+    Send,
+    Stop,
 }
 
 pub fn glyph(painter: &Painter, glyph: Glyph, rect: Rect, color: Color32) {
@@ -334,6 +343,38 @@ pub fn glyph(painter: &Painter, glyph: Glyph, rect: Rect, color: Color32) {
             let cross = Stroke::new((1.3 * g.unit).max(1.0), Color32::WHITE);
             painter.line_segment([g.at(5.8, 5.8), g.at(10.2, 10.2)], cross);
             painter.line_segment([g.at(10.2, 5.8), g.at(5.8, 10.2)], cross);
+        }
+        Glyph::Chat => {
+            painter.rect_stroke(
+                g.rect(1.5, 2.5, 13.0, 9.0),
+                g.radius(2.8),
+                pen,
+                StrokeKind::Inside,
+            );
+            line(&[(5.0, 11.0), (5.0, 14.0), (8.4, 11.0)]);
+        }
+        Glyph::Settings => {
+            for (y, knob) in [(4.0, 10.5), (8.0, 5.5), (12.0, 9.5)] {
+                line(&[(2.0, y), (14.0, y)]);
+                painter.circle_filled(g.at(knob, y), 2.1 * g.unit, color);
+            }
+        }
+        Glyph::Compose => {
+            line(&[
+                (8.0, 3.5),
+                (3.0, 3.5),
+                (3.0, 13.0),
+                (12.5, 13.0),
+                (12.5, 8.0),
+            ]);
+            line(&[(13.6, 2.4), (7.4, 8.6)]);
+        }
+        Glyph::Send => {
+            line(&[(8.0, 12.8), (8.0, 3.6)]);
+            line(&[(4.0, 7.4), (8.0, 3.4), (12.0, 7.4)]);
+        }
+        Glyph::Stop => {
+            painter.rect_filled(g.rect(4.0, 4.0, 8.0, 8.0), g.radius(1.6), color);
         }
     }
 }

@@ -1,20 +1,25 @@
 //! A native inspector for a running Urbit ship, in the manner of Finder.
 
 mod aura;
+mod chat;
 mod docs;
 mod icons;
 mod model;
 mod noun;
 mod probe;
+mod settings;
 mod ship;
 mod ui;
 mod verb;
 mod wine;
 
+use std::io::Write;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use model::{Conn, Model};
+use settings::Settings;
 
 const USAGE: &str = "\
 Ship Inspector: browse a running Urbit ship's agents and vanes.
@@ -41,10 +46,18 @@ OPTIONS:
     --no-inspector   Start with the inspector pane hidden
     --no-docs        Start with the documentation panel closed; closed, it
                      asks docs.urbit.org for nothing
-    --screenshot F   Save a PNG of the window to F once it has loaded, and exit
+    --ask TEXT       Put a question about the selection to the assistant: the
+                     window opens the chat with it; with --dump the answer
+                     is printed. Given again, it asks a follow-up.
+    --screenshot F   Save a PNG of the window to F once it has loaded, and
+                     the assistant has answered, and exit
     --wait SECONDS   With --screenshot: wait this long after loading first
-    --click X,Y      With --screenshot: click this point of the window first;
-                     may be given several times
+    --click X,Y      With --screenshot: click this point of the window first
+    --type TEXT      With --screenshot: type this where the cursor is and
+                     press Return. Clicks and typing happen in the order
+                     given, each once the window has come to rest.
+    --impatient      With --screenshot: do not wait for the assistant to
+                     finish an answer before clicking, typing or the picture
     -h, --help       Show this help
 ";
 
@@ -63,9 +76,18 @@ pub struct Options {
     pub filter: Option<String>,
     pub no_inspector: bool,
     pub no_docs: bool,
+    pub ask: Vec<String>,
     pub screenshot: Option<String>,
     pub wait: f32,
-    pub clicks: Vec<(f32, f32)>,
+    pub acts: Vec<Act>,
+    pub impatient: bool,
+}
+
+/// Something done to the window before its picture is taken.
+#[derive(Clone)]
+pub enum Act {
+    Click(f32, f32),
+    Type(String),
 }
 
 fn options() -> Result<Options, String> {
@@ -100,6 +122,7 @@ fn options() -> Result<Options, String> {
             "--filter" => options.filter = Some(value("--filter")?),
             "--no-inspector" => options.no_inspector = true,
             "--no-docs" => options.no_docs = true,
+            "--ask" => options.ask.push(value("--ask")?),
             "--screenshot" => options.screenshot = Some(value("--screenshot")?),
             "--wait" => {
                 options.wait = value("--wait")?
@@ -111,10 +134,11 @@ fn options() -> Result<Options, String> {
                 let parsed = point
                     .split_once(',')
                     .and_then(|(x, y)| Some((x.parse().ok()?, y.parse().ok()?)));
-                options
-                    .clicks
-                    .push(parsed.ok_or(format!("--click wants X,Y, not {point}"))?);
+                let (x, y) = parsed.ok_or(format!("--click wants X,Y, not {point}"))?;
+                options.acts.push(Act::Click(x, y));
             }
+            "--type" => options.acts.push(Act::Type(value("--type")?)),
+            "--impatient" => options.impatient = true,
             "-h" | "--help" => {
                 print!("{USAGE}");
                 std::process::exit(0);
@@ -180,6 +204,70 @@ fn dump(options: &Options) -> Result<(), String> {
     model.shutdown();
     if let Some((notice, _)) = &model.notice {
         println!("   notice: {notice}");
+    }
+    if !options.ask.is_empty() {
+        let login = chat::Login {
+            url,
+            code,
+            insecure: options.insecure,
+        };
+        ask(&model, login, &options.ask)?;
+    }
+    Ok(())
+}
+
+/// Put questions about the selection to the assistant, one after another,
+/// and print the answers as they arrive.
+fn ask(model: &Model, login: chat::Login, questions: &[String]) -> Result<(), String> {
+    let settings = Settings::load();
+    let key = settings.api_key().ok_or(
+        "--ask needs an OpenRouter key: set one in the window's settings, or in \
+         $OPENROUTER_API_KEY",
+    )?;
+    let ship = match &model.conn {
+        Conn::Online { name, .. } => format!("~{name}"),
+        _ => String::new(),
+    };
+    let assistant = chat::Assistant::new(Arc::new(|| {}));
+    let mut talk = chat::Conversation::default();
+    let mut tools = true;
+    for (id, text) in questions.iter().enumerate() {
+        assistant.ask(chat::Ask {
+            id: id as u64,
+            key: key.clone(),
+            base: settings.base().to_string(),
+            model: settings.model.clone(),
+            messages: talk.ask(&ship, chat::snapshot(model), None, text),
+            tools,
+            login: login.clone(),
+            stop: Arc::new(AtomicBool::new(false)),
+        });
+        println!("── {} answers: {text}", settings.model);
+        loop {
+            match assistant.wait(Duration::from_secs(600)) {
+                Some((_, chat::Event::Text(text))) => {
+                    print!("{text}");
+                    let _ = std::io::stdout().flush();
+                }
+                Some((_, chat::Event::Look(path))) => {
+                    println!("\n   [looked at {}]", path.join(" › "));
+                }
+                Some((_, chat::Event::Blind)) => {
+                    println!("   [this model cannot read the ship]");
+                    tools = false;
+                }
+                Some((_, chat::Event::Done { messages, cost })) => {
+                    println!();
+                    if let Some(cost) = cost {
+                        println!("   cost: ${cost:.4}");
+                    }
+                    talk.answered(messages);
+                    break;
+                }
+                Some((_, chat::Event::Failed(err))) => return Err(err),
+                None => return Err("the assistant went quiet".into()),
+            }
+        }
     }
     Ok(())
 }
