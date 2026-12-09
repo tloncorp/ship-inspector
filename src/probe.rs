@@ -15,11 +15,12 @@
 
 use crate::aura;
 use crate::key::Key;
+use crate::noun::Atom;
 use crate::wine::Axis;
 use std::sync::OnceLock;
 
 /// Longest probe we will send. A 64 KB query has been seen to crash vere.
-pub const MAX_SOURCE: usize = 3_000;
+pub const MAX_SOURCE: usize = 3_600;
 
 /// One step from a value to something inside it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -43,6 +44,59 @@ pub struct FieldAsk {
     pub axis: Axis,
     pub budget: u32,
     pub count: Count,
+}
+
+/// A way from a row down to one of its fields. Each step goes to an axis;
+/// one with an atom goes nowhere and holds only if that atom is what sits
+/// there, which is how a way made for one case of a union knows its rows.
+pub type Trail = Vec<(Axis, Option<Atom>)>;
+
+/// A field of a row, of its key or of its value, by the trails that may lead
+/// to it. The first that holds is followed.
+#[derive(Clone, Debug)]
+pub struct Aim {
+    pub on_key: bool,
+    pub trails: Vec<Trail>,
+}
+
+/// What a test asks of a field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    /// The field is this noun.
+    Is,
+    /// The field is this atom, or a cell headed by it: a tag.
+    Head,
+    /// The field is an atom no less than this.
+    Min,
+    /// The field is an atom no more than this.
+    Max,
+    /// The field is text with this in it.
+    Has,
+}
+
+#[derive(Clone, Debug)]
+pub struct Test {
+    pub aim: Aim,
+    pub how: How,
+    pub arg: Key,
+    /// Whether the test is to hold, or to fail.
+    pub want: bool,
+}
+
+/// A run of the rows of a list or of a tree: `step` of them from `offset`
+/// on. The items of a tree are counted off in the order `tap` lays them out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Run {
+    pub list: bool,
+    pub offset: u64,
+    pub step: u32,
+}
+
+/// Rows that only name what they stand for: the scry that fetches it by key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opener {
+    Peers,
+    Chums,
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +135,25 @@ pub enum Op {
     Bytes { offset: u64, len: u32 },
     /// The value itself, for answers known to be small.
     Whole,
+    /// The rows of a run that pass every test: at most `limit` of them, each
+    /// with its key and the fields of `shows`. Answers `[now seen found]`.
+    Search {
+        run: Run,
+        /// Whether the nodes of the tree are key-value pairs.
+        paired: bool,
+        open: Option<Opener>,
+        tests: Vec<Test>,
+        shows: Vec<Aim>,
+        limit: u32,
+        budget: u32,
+    },
+    /// What each row of a run counts as at one field, for a tally.
+    Census {
+        run: Run,
+        paired: bool,
+        open: Option<Opener>,
+        aim: Aim,
+    },
 }
 
 /// The helper arms, as they are written.
@@ -130,11 +203,16 @@ fn names(hoon: &str) -> impl Iterator<Item = &str> {
 fn arms() -> &'static [Arm] {
     static ARMS: OnceLock<Vec<Arm>> = OnceLock::new();
     ARMS.get_or_init(|| {
-        // An arm runs from its `++` to the next one, or to the end of the core.
+        // An arm runs from its `++` or `+$` to the next one, or to the end of
+        // the core.
         let mut texts: Vec<(&'static str, String)> = Vec::new();
         for line in HELPERS.lines() {
-            if let Some(rest) = line.strip_prefix("++  ") {
-                texts.push((rest.trim(), String::new()));
+            let head = line
+                .strip_prefix("++  ")
+                .or_else(|| line.strip_prefix("+$  "));
+            if let Some(rest) = head {
+                let name = rest.split_whitespace().next().unwrap_or_default();
+                texts.push((name, String::new()));
             } else if line == "--" {
                 break;
             }
@@ -203,6 +281,73 @@ fn flag(yes: bool) -> &'static str {
     } else {
         "|"
     }
+}
+
+/// A trail as the list of `[axis want]` that `follow` takes.
+fn trail(trail: &Trail) -> String {
+    if trail.is_empty() {
+        return "~".into();
+    }
+    let steps: Vec<String> = trail
+        .iter()
+        .map(|(axis, want)| match want {
+            Some(atom) => format!("[{} `{}]", aura::ud(&axis.atom()), aura::fmt("ux", atom)),
+            None => format!("[{} ~]", aura::ud(&axis.atom())),
+        })
+        .collect();
+    format!("~[{}]", steps.join(" "))
+}
+
+fn aim(aim: &Aim) -> String {
+    let trails: Vec<String> = aim.trails.iter().map(trail).collect();
+    format!("[{} ~[{}]]", flag(aim.on_key), trails.join(" "))
+}
+
+/// A list of things as Hoon, which writes an empty one differently.
+fn listed(items: Vec<String>) -> String {
+    if items.is_empty() {
+        "~".into()
+    } else {
+        format!("~[{}]", items.join(" "))
+    }
+}
+
+fn how(how: How) -> &'static str {
+    match how {
+        How::Is => "%is",
+        How::Head => "%head",
+        How::Min => "%min",
+        How::Max => "%max",
+        How::Has => "%has",
+    }
+}
+
+/// The rows of a run of the list or tree at `at`. A tree is laid out as a
+/// list first, by a jet, afresh for every run.
+fn rows(at: &str, run: &Run) -> String {
+    let items = match run.list {
+        true => format!("(as-list {at})"),
+        false => format!("~(tap in (as-tree {at}))"),
+    };
+    format!(
+        "(scag {} (slag {} {items}))",
+        ud(run.step as u64),
+        ud(run.offset)
+    )
+}
+
+/// The gate that fetches what a row stands for, as the unit `unpack` takes.
+/// Both are scries by ship into Ames, read as plain nouns.
+fn opener(open: Option<Opener>) -> String {
+    let place = match open {
+        None => return "~".into(),
+        Some(Opener::Peers) => "peers",
+        Some(Opener::Chums) => "chums",
+    };
+    format!(
+        "`|=(key=* ?>(?=(@ key) .^(* %ax (scot %p our.bowl) %$ (scot %da now.bowl) %{place} \
+         (scot %p key) ~)))"
+    )
 }
 
 /// The Hoon for `op` applied at `steps` inside the value of `expr`.
@@ -277,6 +422,50 @@ pub fn source(expr: &str, steps: &[Step], op: &Op, known: Option<u64>) -> Result
             format!("(cut 3 [{} {}] ;;(@ {at}))", ud(*offset), ud(*len as u64))
         }
         Op::Whole => at,
+        Op::Search {
+            run,
+            paired,
+            open,
+            tests,
+            shows,
+            limit,
+            budget,
+        } => {
+            let tests = tests
+                .iter()
+                .map(|test| {
+                    format!(
+                        "[{} {} {} {}]",
+                        aim(&test.aim),
+                        how(test.how),
+                        test.arg.hoon("literal"),
+                        flag(test.want)
+                    )
+                })
+                .collect();
+            format!(
+                "[now.bowl (search {} {} {} {} {} {} {})]",
+                rows(&at, run),
+                flag(*paired),
+                opener(*open),
+                listed(tests),
+                listed(shows.iter().map(aim).collect()),
+                ud(*limit as u64),
+                ud(*budget as u64)
+            )
+        }
+        Op::Census {
+            run,
+            paired,
+            open,
+            aim: field,
+        } => format!(
+            "(census {} {} {} {})",
+            rows(&at, run),
+            flag(*paired),
+            opener(*open),
+            aim(field)
+        ),
     };
 
     let helpers = needed(&call);
@@ -497,6 +686,113 @@ mod tests {
                 src.len()
             );
         }
+    }
+
+    /// A search of the kind the assistant asks for: a field under a union
+    /// case, tested against a value, with a field shown.
+    fn search(open: Option<Opener>, tests: usize, arg: Key) -> Op {
+        let mark = Some(Atom::from_str("known"));
+        let field = Aim {
+            on_key: false,
+            trails: vec![vec![
+                (Axis::default().head(), mark),
+                (Axis::default().tail().tail().head(), None),
+            ]],
+        };
+        let test = Test {
+            aim: field.clone(),
+            how: How::Has,
+            arg,
+            want: true,
+        };
+        Op::Search {
+            run: Run {
+                list: false,
+                offset: 3_000,
+                step: 1_500,
+            },
+            paired: true,
+            open,
+            tests: vec![test; tests],
+            shows: vec![field],
+            limit: 50,
+            budget: 16,
+        }
+    }
+
+    #[test]
+    fn what_is_searched_for_is_sent_as_a_number() {
+        // Evaluated, this would never end. It is only ever bytes to compare.
+        let hostile = "|-($)";
+        let op = search(None, 1, Key::Atom(Atom::from_str(hostile)));
+        let src = source("-", &[], &op, None).unwrap();
+        assert!(!src.contains(hostile), "{src}");
+        let field = "[| ~[~[[2 `0x6e.776f.6e6b] [14 ~]]]]";
+        let call = format!(
+            "[now.bowl (search (scag 1.500 (slag 3.000 ~(tap in (as-tree q.target)))) & ~ \
+             ~[[{field} %has 0x29.2428.2d7c &]] ~[{field}] 50 16)]"
+        );
+        assert!(src.contains(&call), "{src}");
+        // A value written as a literal is parsed on the ship, and not run.
+        let op = search(None, 1, Key::Literal("~2026.12.9".into()));
+        let src = source("-", &[], &op, None).unwrap();
+        assert!(
+            src.contains("%has (literal 0x392e.3231.2e36.3230.327e) &"),
+            "{src}"
+        );
+        assert!(!src.contains("~2026.12.9"), "{src}");
+    }
+
+    #[test]
+    fn a_search_carries_only_what_it_uses() {
+        let plain = source(
+            "-",
+            &[],
+            &search(None, 1, Key::Atom(Atom::from_u64(1))),
+            None,
+        )
+        .unwrap();
+        for arm in [
+            "search", "passes", "judge", "reach", "follow", "dig", "unpack", "prune",
+        ] {
+            assert!(plain.contains(&format!("++  {arm}")), "{arm}: {plain}");
+        }
+        for arm in ["walk", "census", "gist", "lookup", "literal"] {
+            assert!(!plain.contains(&format!("++  {arm}")), "{arm}: {plain}");
+        }
+        assert!(!plain.contains(".^"), "{plain}");
+        // Rows that are links are opened by a scry the inspector wrote.
+        let linked = search(Some(Opener::Peers), 1, Key::Atom(Atom::from_u64(1)));
+        let linked = source("-", &[], &linked, None).unwrap();
+        assert!(linked.contains("%peers (scot %p key) ~)"), "{linked}");
+        let census = Op::Census {
+            run: Run {
+                list: true,
+                offset: 0,
+                step: 8_000,
+            },
+            paired: false,
+            open: None,
+            aim: Aim {
+                on_key: true,
+                trails: vec![Vec::new()],
+            },
+        };
+        let census = source("-", &[], &census, None).unwrap();
+        assert!(
+            census.contains("(census (scag 8.000 (slag 0 (as-list q.target))) | ~ [& ~[~]])"),
+            "{census}"
+        );
+        assert!(!census.contains("++  search") && !census.contains("++  prune"));
+    }
+
+    #[test]
+    fn a_search_with_several_tests_fits_and_one_with_too_many_is_refused() {
+        let key = || Key::Literal("~2026.12.9..16.02.50..95db".into());
+        let src = source("-", &[], &search(Some(Opener::Chums), 4, key()), None).unwrap();
+        assert!(src.len() <= MAX_SOURCE, "{} bytes", src.len());
+        let err = source("-", &[], &search(Some(Opener::Chums), 40, key()), None).unwrap_err();
+        assert!(err.contains("more than the"), "{err}");
     }
 
     #[test]

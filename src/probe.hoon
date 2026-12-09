@@ -232,4 +232,177 @@
   ?:  =(0 axis)
     0
   (row axis .*(noun [0 (peg axis 2)]) budgets)
+::  +trail: a way from a row down to one of its fields
+::
+::    Each step goes to an axis. A step with .want goes nowhere: it holds
+::    only if the atom at its axis is the one wanted. That is how a trail
+::    made for one case of a union tells that a row is some other case.
+::
++$  trail  (list [axis=@ want=(unit @)])
+::  +aim: a field of a row, by the trails that may lead to it
+::
+::    A row is a key and a value, and .on-key says which the trails start
+::    from. The first trail that holds is the one followed.
+::
++$  aim  [on-key=? trails=(list trail)]
+::  +test: something asked of a field, and whether it is wanted true
+::
++$  test  [=aim how=@tas arg=* want=?]
+::  +hit: a row that was found: its place, its key and the fields shown
+::
++$  hit  [place=@ud key=* shown=(list (unit *))]
+::  +dig: the part of a noun at an axis, if the noun goes that deep
+::
+++  dig
+  |=  [noun=* axis=@]
+  ^-  (unit *)
+  ?:  (lte axis 1)
+    `noun
+  ?@  noun
+    ~
+  ?:  =(2 (cap axis))
+    $(noun -.noun, axis (mas axis))
+  $(noun +.noun, axis (mas axis))
+::  +follow: where a trail leads in a noun, if it holds there
+::
+++  follow
+  |=  [noun=* =trail]
+  ^-  (unit *)
+  ?~  trail
+    `noun
+  =/  part  (dig noun axis.i.trail)
+  ?~  part
+    ~
+  ?~  want.i.trail
+    $(noun u.part, trail t.trail)
+  ?.  =(u.part u.want.i.trail)
+    ~
+  $(trail t.trail)
+::  +reach: the field of a row that an aim is at, if the row has it
+::
+++  reach
+  |=  [key=* value=* =aim]
+  =/  noun  ?:(on-key.aim key value)
+  =/  trails  trails.aim
+  |-
+  ^-  (unit *)
+  ?~  trails
+    ~
+  =/  part  (follow noun i.trails)
+  ?^  part
+    part
+  $(trails t.trails)
+::  +judge: whether a field is as a test asks
+::
+::    %head is for a value that may carry a tag: it compares the head of a
+::    cell, or an atom whole. %has looks for text in the first 512 bytes.
+::
+++  judge
+  |=  [part=* how=@tas arg=*]
+  ^-  ?
+  ?+  how  |
+    %is  =(part arg)
+    %head  =(arg ?^(part -.part part))
+    %min  &(?=(@ part) ?=(@ arg) (gte part arg))
+    %max  &(?=(@ part) ?=(@ arg) (lte part arg))
+    %has  &(?=(@ part) ?=(@ arg) ?=(^ (find (trip arg) (trip (end [3 512] part)))))
+  ==
+::  +passes: whether a row meets every test
+::
+::    A row without a field fails whatever is asked of that field.
+::
+++  passes
+  |=  [key=* value=* tests=(list test)]
+  ^-  ?
+  ?~  tests
+    &
+  =/  part  (reach key value aim.i.tests)
+  ?~  part
+    |
+  ?.  =(want.i.tests (judge u.part how.i.tests arg.i.tests))
+    |
+  $(tests t.tests)
+::  +unpack: the key and the value of a row
+::
+::    .paired says an item is a [key value] pair; any other item is its own
+::    key. .open, when there is one, makes the value from the key instead,
+::    for rows that only name what they stand for.
+::
+++  unpack
+  |=  [item=* paired=? open=(unit $-(* *))]
+  ^-  [key=* value=*]
+  =/  [key=* value=*]
+    ?:  &(paired ?=(^ item))
+      item
+    [item item]
+  ?~  open
+    [key value]
+  [key (u.open key)]
+::  +search: the rows among some that meet every test
+::
+::    Stops once it has .limit of them. Answers with how many rows it got
+::    through and the rows it found, last first: each with its place among
+::    those gone through, its key, and the fields of .shows cut to .budget.
+::
+++  search
+  |=  $:  items=(list)
+          paired=?
+          open=(unit $-(* *))
+          tests=(list test)
+          shows=(list aim)
+          limit=@ud
+          budget=@ud
+      ==
+  =|  [seen=@ud found=(list hit)]
+  |-
+  ^-  [seen=@ud found=(list hit)]
+  ?:  |(?=(~ items) =(0 limit))
+    [seen found]
+  =/  [key=* value=*]  (unpack i.items paired open)
+  ?.  (passes key value tests)
+    $(items t.items, seen +(seen))
+  =/  shown
+    %+  turn  shows
+    |=  =aim
+    =/  part  (reach key value aim)
+    ?~  part
+      ~
+    `pruned:(prune u.part budget)
+  %=  $
+    items  t.items
+    seen  +(seen)
+    limit  (dec limit)
+    found  [[seen pruned:(prune key budget) shown] found]
+  ==
+::  +gist: what a field counts as in a tally
+::
+::    A short atom counts as itself, and a cell with a tag as its tag.
+::    Anything else counts by what kind of thing it is: 2 a cell without a
+::    tag, 3 a field the row does not have, 4 a long atom, 5 a long tag.
+::
+++  gist
+  |=  part=(unit *)
+  ^-  [kind=@ what=@]
+  ?~  part
+    [3 0]
+  =/  [kind=@ what=*]
+    ?^  u.part
+      [1 -.u.part]
+    [0 u.part]
+  ?^  what
+    [2 0]
+  ?:  (gth (met 3 what) 64)
+    [(add 4 kind) 0]
+  [kind what]
+::  +census: what each of some rows counts as at one field, last row first
+::
+++  census
+  |=  [items=(list) paired=? open=(unit $-(* *)) =aim]
+  =|  gists=(list [kind=@ what=@])
+  |-
+  ^-  (list [kind=@ what=@])
+  ?~  items
+    gists
+  =/  [key=* value=*]  (unpack i.items paired open)
+  $(items t.items, gists [(gist (reach key value aim)) gists])
 --

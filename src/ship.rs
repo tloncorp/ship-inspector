@@ -16,7 +16,7 @@ pub const HOST: &str = "hood";
 
 /// Longest URL we will send. Eyre's cost per request grows faster than
 /// linearly with the URL, and very long ones can exhaust the ship's memory.
-const MAX_URL: usize = 6_000;
+const MAX_URL: usize = 7_000;
 
 pub struct Ship {
     agent: ureq::Agent,
