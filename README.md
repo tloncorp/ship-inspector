@@ -75,6 +75,14 @@ type), ⌘F filters the last column, ⌘[ and ⌘] go back and forward, ⌘I tog
 the inspector, ⌘D toggles the documentation, ⌘L toggles the assistant, ⌘,
 opens its settings, ⌘↩ runs a query. On Linux and Windows ⌘ is Ctrl.
 
+In a map or a set, a key typed into the filter and followed by Return goes to
+that entry, whether or not it is among the rows loaded. Write the key as a row
+shows it: `~zod`, `%chat`, `/sys/kelvin`, `1.024`, `[~zod %chat]`. A ship may go
+without its `~`, a name without its `%`, text without its quotes and a number
+without its dots. `--select` reaches a row of a map the same way, so
+`--select 'Desks|%base|hit|1|q|/sys/hoon/hoon'` works however far into the map
+that file is.
+
 ## Documentation panel
 
 The panel between the columns and the path bar follows the selection. Click its
@@ -143,7 +151,8 @@ about an unchanged selection does not send it again.
 ### Reading the ship
 
 The model is given one tool, `look`. It takes a path, which is a place and then
-row names, and returns what the columns and the inspector would show there. The
+row names, and returns what the columns and the inspector would show there. A
+row of a map can be named by its key before the listing has reached it. The
 model can use it up to eight times for one answer, and each place it read is
 listed in the answer. It is given nothing else: it
 cannot poke, run a query, kill a thread, clear a cache entry or listen to an
@@ -214,6 +223,11 @@ program that returns one bounded piece:
 - **One column per request.** A tuple's fields are fetched together. Lists come
   120 rows at a time. Maps and sets are walked in place with a cursor, 120
   entries at a time, without flattening the tree.
+- **Keys looked up, not paged to.** Going to a key is one request. The ship
+  goes down the map the way a map is ordered, one node per level, and sends back
+  that entry alone. What was typed is never sent as Hoon: its shape is read
+  here, and an atom that is not text goes as the bytes typed, which the ship
+  parses as a literal.
 - **Large atoms on demand.** Text and other big atoms load in 8 KB pages, only
   when selected.
 - **Types fetched once.** The type of a root is fetched on first open and kept;
@@ -237,6 +251,8 @@ Costs that remain:
 - Counting a list or a map walks it once. That allocates nothing and took well
   under a second for 300,000 items on a test ship, but it is not constant time.
 - Reaching row *n* of a list walks to *n*.
+- A key that is not there costs one walk of the map, as counting it does. So
+  does any key of a `mop`, which is kept in an order of its own.
 - A probe's Hoon is capped at 2,400 characters, which also limits how long a
   custom query can be.
 
@@ -281,6 +297,7 @@ order. A picture waits for the answer unless `--impatient` is given.
 | `noun.rs`, `aura.rs` | Nouns, `jam` and `cue`, atom formatting by aura |
 | `wine.rs` | Types as the ship describes them, and reading a value by its type |
 | `probe.rs` | The Hoon sent to the ship |
+| `key.rs` | Reading a key typed into the filter |
 | `ship.rs` | Login, probes, pokes and subscriptions over Eyre |
 | `verb.rs` | The types of verb events |
 | `model.rs` | The tree of nodes, paging, history, the worker thread, where the docs cover each node |
