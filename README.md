@@ -133,10 +133,9 @@ The speech-bubble button in the toolbar, or ⌘L, opens a panel on the right
 where you can ask about the ship in plain language. The sliders button in the
 panel's header, or ⌘, opens the settings. Choose [OpenRouter](https://openrouter.ai)
 with an API key, or a signed-in local Codex, Claude Code, or Antigravity CLI.
-OpenRouter supports model selection, and its models read the ship with the
-tools described below. So does Claude Code, which can also be run as your own,
-with everything it knows and can do ([below](#claude-code)). Codex and
-Antigravity answer from the current selection and conversation, without tools.
+OpenRouter supports model selection. All four read the ship with the tools
+described below, and the three CLIs can also be run with your own setup: your
+instructions, skills and tools ([below](#command-line-assistants)).
 The OpenRouter key can be pasted as it sits in a shell
 profile, quotes and `export OPENROUTER_API_KEY=` included: the key is picked
 out of it. With no key saved, `$OPENROUTER_API_KEY` is used. The model is
@@ -214,53 +213,94 @@ next. Once a later question is asked it is cut to its first 300 characters, so
 that a long conversation does not grow, and cost more, with every lookup ever
 made. Changing the model keeps the questions and answers and drops the lookups.
 
-### Claude Code
+### Command-line assistants
 
-With Claude Code as the provider, each question starts `claude` signed in as
-you are, and what it answers is shown as it comes. It is given the three tools
-above as an MCP server, and the server it starts is this program again, with
-`--mcp`. That process holds nothing. It passes each call down a socket to the
-inspector you are using, which reads the ship over its own login and sends
-back the same text, with the same things withheld, that a hosted model would
-get. So neither the ship's address nor its code reaches Claude Code or anything
-it starts. The socket is in a folder only you can enter, and is there only
-while a question is being answered.
+Instead of OpenRouter, the assistant can use a coding assistant that is
+already installed and signed in on your computer: Codex (`codex`), Claude Code
+(`claude`) or Antigravity (`agy`). The inspector starts it for each question
+and shows the answer as it arrives. Questions count against that account, and
+the model is whichever one the program is set to use. An answer may take up to
+ten minutes.
 
-As it comes, it has those three tools and no others: its own tools, skills
-and MCP servers are left out, and it runs in a temporary folder.
+Each of them gets the three tools above, so it can look things up on your
+ship. It can't change anything there.
 
-*Use my Claude Code setup*, in the settings, runs it as you would in a
-terminal, in a folder you choose. It then has that project's `CLAUDE.md`, your
-memory, your skills, your MCP servers and its own tools, along with the ship's.
-It can read the source of the agent whose state you are looking at, use a
-skill you wrote for reading Hoon, or check what it finds against notes it kept
-from other work. The lines above an answer then also name the other tools it
-used.
+They need macOS or Linux. On Windows only OpenRouter works.
 
-The inspector allows it the three ship tools and nothing more. Everything else
-is decided by your own Claude Code settings: what they allow, it may do, and
-what would stop to ask you is refused, since there is no one to ask. The
-inspector never passes a flag that loosens its permissions.
+#### By default: the ship and little else
 
-Turn this on knowing what it joins together. A ship's state holds text that
-other ships wrote: messages, group names, profile fields. With the tools alone
-such text can at worst mislead an answer. Run as your own, it reaches an
-assistant that can do whatever your settings allow without asking, in that
-folder and through your connectors. If those settings allow shell commands or
-network access freely, a message written to be read as an instruction has
-that much to work with. Claude Code is told that what the ship returns is
-data, which lowers the odds and does not remove them.
+Unless you turn on the option below, the assistant is kept away from the rest
+of your computer, as far as each program allows:
+
+| | Where it runs | What it can do besides read the ship | What it can't do |
+| --- | --- | --- | --- |
+| Claude Code | A temporary folder | Nothing. It has no other tools. | Use your files, skills or MCP servers |
+| Codex | An empty folder, without your Codex config and rules | Nothing. Its shell, web search, plugins and connected apps are switched off. | Run commands, change files, use the web |
+| Antigravity | An empty folder | Search the web, and read and write files in that empty folder | Run commands, use your files |
+
+Antigravity has no switch that turns its own tools off. It asks before it uses
+one, and the inspector answers for you: yes to the three ship tools, no to
+everything else. Web search and files in the folder it runs in are the two
+things it doesn't ask about, which is why it gets an empty folder.
+
+#### Use my setup
+
+*Use my Codex setup* in the settings (or *Claude Code*, or *Antigravity*) runs
+the program in a folder you choose, as if you had started it there in a
+terminal. It then has that project's instructions (`AGENTS.md`, `CLAUDE.md`),
+your skills and MCP servers, and its own tools, along with the ship's. It can
+read the source of the agent whose state you are looking at, or use a skill
+you wrote for reading Hoon. The lines above an answer name the other tools it
+used. With Codex and Antigravity, one it was refused is listed as refused.
+
+**Permissions.** Your own settings for the program still apply. The inspector
+allows the three ship tools and nothing else, and never passes a flag that
+skips permissions or a sandbox. Nobody can click "approve" from here, so
+anything that would ask you first is refused:
+
+- Claude Code does what your permission rules already allow.
+- Codex runs commands inside the sandbox your Codex config sets, which is
+  read-only unless you changed it.
+- Antigravity may read and change files in the folder without asking. Commands
+  and its other tools ask, and are refused.
+
+**Risk.** Your ship holds text that other people wrote: messages, group names,
+profile fields. A message can be written to look like an instruction. With the
+ship tools alone, the worst that does is a wrong answer. With your setup on,
+the assistant that reads that message can also do whatever your settings let
+it do without asking. Each program is told that what the ship returns is data,
+which lowers the odds and does not remove them. Turn this on only if the
+program needs your approval before it runs commands, changes files or uses the
+network. For Antigravity, also pick a folder you can restore, such as a git
+repository.
+
+#### Your ship login stays with the inspector
+
+The assistant never gets your ship's address or access code. It gets the tools
+as an MCP server, and that server is this program started a second time, with
+`--mcp`. The second copy knows nothing about your ship. It passes each request
+over a local socket to the inspector you have open, which reads the ship and
+sends back the same text an OpenRouter model would get, with the same secrets
+taken out. The socket is in a folder only you can open, and exists only while
+a question is being answered.
+
+#### What the programs keep
+
+Claude Code and Codex are started so that they don't save the question in
+their own history. Antigravity saves each question as a conversation in its
+history, and keeps a copy of the ship tools' descriptions in
+`~/.gemini/antigravity-cli/mcp/ship/`. The inspector does not change any
+program's saved settings.
 
 ### What leaves your computer
 
 Nothing, until you ask something. Then the question, the selection, the
 documentation excerpt and whatever the model looks up go to the chosen
-provider: to OpenRouter, or through Claude Code to its model provider. Codex
-and Antigravity receive the question, selection and conversation through
-their existing local sign-in. The app does not pass any CLI the ship login.
-Run as your own, Claude Code may also send what it reads wherever its other
-tools and MCP servers reach. Opening OpenRouter settings fetches its public
-model list; no key is sent for that.
+provider: to OpenRouter, or through Codex, Claude Code or Antigravity to its
+model provider. The app does not pass any CLI the ship login. With your own
+setup on, a CLI may also send what it reads wherever its other tools and MCP
+servers reach, and Antigravity can search the web either way. Opening
+OpenRouter settings fetches its public model list; no key is sent for that.
 
 A short list of secrets is taken out of what is sent:
 
@@ -278,10 +318,10 @@ that the model reads, is sent as it appears.
 
 Part of what the model reads was written by other ships, and could be written
 to mislead it. With the inspector's tools alone the model can only read, so
-the worst such text can do is waste lookups or skew an answer. Claude Code run
-as your own can do more, as said [above](#claude-code). A link in an answer
-opens in a browser only if it
-leads to docs.urbit.org; any other is shown as text, with its address.
+the worst such text can do is waste lookups or skew an answer. A CLI using
+your own setup can do more, as said [above](#use-my-setup). A link in an
+answer opens in a browser only if it leads to docs.urbit.org; any other is
+shown as text, with its address.
 
 ### Settings file
 
@@ -298,9 +338,10 @@ A `base_url` there points the assistant at another service that speaks the same
 chat-completions protocol, with streaming and tools, in place of
 `https://openrouter.ai/api/v1`. The key is then sent to that service.
 
-For Claude Code run as your own, `own_setup` is `true` and `folder` is where it
-runs, with a leading `~` for your home folder, which is also where it runs when
-none is given:
+The provider is `openrouter`, `codex`, `claude` or `antigravity`. For a CLI
+that uses your own setup, `own_setup` is `true` and `folder` is where it runs,
+with a leading `~` for your home folder, which is also where it runs when none
+is given:
 
 ```json
 { "provider": "claude", "own_setup": true, "folder": "~/src/urbit" }
@@ -432,7 +473,7 @@ ship-inspector --dump --tool find '{"path": ["Peers"], "where": [{"at": ["qos"],
 | `model/query.rs` | The assistant's searches and counts: fields found in the rows' type, values read, runs asked for |
 | `docs.rs` | Fetching and reading pages of docs.urbit.org |
 | `chat.rs` | The assistant: the conversation, the OpenRouter client, running the CLIs, the tools, what is withheld |
-| `bridge.rs` | The tools as an MCP server for Claude Code, and the socket its calls come down |
+| `bridge.rs` | The tools as an MCP server for the command-line assistants, and the socket their calls come down |
 | `settings.rs` | The settings file |
 | `fonts.rs` | Finding the system's interface and monospace fonts |
 | `ui.rs`, `ui/assist.rs`, `icons.rs` | The window; the assistant's panel and settings |
