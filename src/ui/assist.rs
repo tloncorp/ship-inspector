@@ -22,6 +22,41 @@ const BLIND: &str =
     "This model can't look things up on your ship. It only sees what you have selected.";
 const KEYS_PAGE: &str = "https://openrouter.ai/keys";
 
+/// What the settings say of a command-line assistant.
+struct Setup {
+    /// What it gets when it runs as the user's own.
+    gets: &'static str,
+    /// What still holds it back then.
+    held: &'static str,
+    /// When that is safe enough to turn on.
+    safe: &'static str,
+    /// What it is left with otherwise.
+    off: &'static str,
+}
+
+fn setup(provider: Provider) -> Setup {
+    match provider {
+        Provider::Codex => Setup {
+            gets: "that project's AGENTS.md and your Codex settings, skills, plugins and MCP servers.",
+            held: "Your Codex settings still apply, including the sandbox. Anything that needs your approval is skipped, because it can't ask you from here.",
+            safe: "Turn this on only if Codex needs your approval to change files or use the network.",
+            off: "When this is off, Codex can read your ship but can't run commands, change files or use the web.",
+        },
+        Provider::Antigravity => Setup {
+            gets: "that project's instruction files and your skills, plugins and MCP servers.",
+            held: "Your Antigravity permissions still apply. It may read and change files in that folder without asking. Anything that does need your approval is skipped, because it can't ask you from here.",
+            safe: "Turn this on only if Antigravity needs your approval to run commands, and pick a folder you can restore, such as a git repository.",
+            off: "When this is off, Antigravity works in an empty folder. It can read your ship and search the web, but can't run commands or use your files.",
+        },
+        Provider::Claude | Provider::OpenRouter => Setup {
+            gets: "that project's CLAUDE.md and your memory, skills, MCP servers and tools.",
+            held: "Your Claude Code permissions still apply. Anything that needs your approval is skipped, because it can't ask you from here.",
+            safe: "Turn this on only if Claude Code needs your approval to run commands or use the network.",
+            off: "When this is off, Claude Code can read your ship but can't use your files, skills or other tools.",
+        },
+    }
+}
+
 enum Part {
     /// Some of the answer, and the blocks it is drawn as.
     Text {
@@ -199,7 +234,7 @@ impl Chat {
     /// Whether to offer the model the ship to read.
     fn tools(&self) -> bool {
         if self.settings.provider != Provider::OpenRouter {
-            return self.settings.provider.has_tools();
+            return true;
         }
         let model = &self.settings.model;
         if self.blind.as_ref() == Some(model) {
@@ -881,7 +916,8 @@ impl App {
                     "Prices are US dollars per million tokens, input / output.",
                     pal.faint,
                 );
-                } else if dialog.provider.has_setup() {
+                } else if let Some(cli) = dialog.provider.cli() {
+                    let setup = setup(dialog.provider);
                     note(
                         ui,
                         "It can look things up on your ship to answer, but it can't change anything there.",
@@ -890,12 +926,15 @@ impl App {
                     ui.add_space(4.0);
                     ui.checkbox(
                         &mut dialog.own_setup,
-                        RichText::new("Use my Claude Code setup").color(pal.text),
+                        RichText::new(format!("Use my {cli} setup")).color(pal.text),
                     );
                     if dialog.own_setup {
                         note(
                             ui,
-                            "Runs Claude Code in the folder below, like starting it there in a terminal. It gets that project's CLAUDE.md and your memory, skills, MCP servers and tools.",
+                            &format!(
+                                "Runs {cli} in the folder below, like starting it there in a terminal. It gets {}",
+                                setup.gets
+                            ),
                             pal.dim,
                         );
                         caption(ui, "Project folder");
@@ -914,41 +953,26 @@ impl App {
                         if !chosen.own_folder().is_some_and(|folder| folder.is_dir()) {
                             note(ui, "This folder doesn't exist.", pal.danger);
                         }
+                        note(ui, setup.held, pal.dim);
                         note(
                             ui,
-                            "Your Claude Code permissions still apply. Anything that needs your approval is skipped, because it can't ask you from here.",
-                            pal.dim,
-                        );
-                        note(
-                            ui,
-                            "Warning: your ship contains text written by other people, such as messages and group names. A message could be written to trick Claude Code into misusing your files or tools. Turn this on only if Claude Code needs your approval to run commands or use the network.",
+                            &format!(
+                                "Warning: your ship contains text written by other people, such as messages and group names. A message could be written to trick {cli} into misusing your files or tools. {}",
+                                setup.safe
+                            ),
                             pal.text,
                         );
                     } else {
-                        note(
-                            ui,
-                            "When this is off, Claude Code can read your ship but can't use your files, skills or other tools.",
-                            pal.dim,
-                        );
+                        note(ui, setup.off, pal.dim);
                     }
-                } else {
-                    note(
-                        ui,
-                        "It only sees what you have selected in the inspector. It can't look up anything else on your ship.",
-                        pal.dim,
-                    );
                 }
                 ui.add_space(6.0);
 
-                note(
-                    ui,
-                    match dialog.provider {
-                        Provider::OpenRouter => "Privacy: your questions and the ship data the assistant reads are sent to OpenRouter and the model's provider. Fields that look like keys, passwords or login cookies are removed first. Everything else is sent as it is, including messages.",
-                        Provider::Claude => "Privacy: your questions and the ship data Claude Code reads are sent to its model provider. Fields that look like keys, passwords or login cookies are removed first. Everything else is sent as it is, including messages.",
-                        _ => "Privacy: your questions and what you have selected are sent to the CLI's model provider. Fields that look like keys, passwords or login cookies are removed first. Everything else is sent as it is, including messages.",
-                    },
-                    pal.dim,
-                );
+                let privacy = match dialog.provider.cli() {
+                    None => "Privacy: your questions and the ship data the assistant reads are sent to OpenRouter and the model's provider. Fields that look like keys, passwords or login cookies are removed first. Everything else is sent as it is, including messages.".to_string(),
+                    Some(cli) => format!("Privacy: your questions and the ship data {cli} reads are sent to its model provider. Fields that look like keys, passwords or login cookies are removed first. Everything else is sent as it is, including messages."),
+                };
+                note(ui, &privacy, pal.dim);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

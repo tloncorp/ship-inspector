@@ -32,14 +32,15 @@ impl Provider {
             Self::Antigravity => "antigravity",
         }
     }
-    /// Whether this is a command-line assistant that reads the ship with
-    /// the inspector's tools.
-    pub fn has_tools(self) -> bool {
-        matches!(self, Self::OpenRouter | Self::Claude)
-    }
-    /// Whether it has a setup of the user's own that it can be run with.
-    pub fn has_setup(self) -> bool {
-        matches!(self, Self::Claude)
+    /// What the command-line assistant is called, for one that is: a program
+    /// on this computer with a setup of the user's own.
+    pub fn cli(self) -> Option<&'static str> {
+        match self {
+            Self::OpenRouter => None,
+            Self::Codex => Some("Codex"),
+            Self::Claude => Some("Claude Code"),
+            Self::Antigravity => Some("Antigravity"),
+        }
     }
     fn from_id(id: &str) -> Self {
         match id {
@@ -207,7 +208,7 @@ impl Settings {
     /// Where a command-line assistant is to run as the user's own, if it
     /// is to: the folder chosen, with a leading `~` read as home, or home.
     pub fn own_folder(&self) -> Option<PathBuf> {
-        if !self.own_setup || !self.provider.has_setup() {
+        if !self.own_setup || self.provider.cli().is_none() {
             return None;
         }
         let home = || std::env::var_os("HOME").map(PathBuf::from);

@@ -87,6 +87,15 @@ impl Bridge {
         Err("The tools cannot be offered to a command-line assistant on this system.".into())
     }
 
+    /// An empty folder to start an assistant in, for one that is to be kept
+    /// from the user's files. It goes when the bridge does.
+    pub fn room(&self) -> Result<PathBuf, String> {
+        let room = self.folder.join("room");
+        std::fs::create_dir_all(&room)
+            .map_err(|err| format!("Could not make a folder for the assistant: {err}"))?;
+        Ok(room)
+    }
+
     /// The server as an assistant is told of it: how to start it.
     pub fn server(&self) -> Result<(String, Vec<String>), String> {
         let program = std::env::current_exe()
