@@ -133,9 +133,11 @@ The speech-bubble button in the toolbar, or ⌘L, opens a panel on the right
 where you can ask about the ship in plain language. The sliders button in the
 panel's header, or ⌘, opens the settings. Choose [OpenRouter](https://openrouter.ai)
 with an API key, or a signed-in local Codex, Claude Code, or Antigravity CLI.
-OpenRouter supports model selection and the `look` tool. The subscription CLIs
-answer from the current selection and conversation, without `look`. The
-OpenRouter key can be pasted as it sits in a shell
+OpenRouter supports model selection, and its models read the ship with the
+tools described below. So does Claude Code, which can also be run as your own,
+with everything it knows and can do ([below](#claude-code)). Codex and
+Antigravity answer from the current selection and conversation, without tools.
+The OpenRouter key can be pasted as it sits in a shell
 profile, quotes and `export OPENROUTER_API_KEY=` included: the key is picked
 out of it. With no key saved, `$OPENROUTER_API_KEY` is used. The model is
 `anthropic/claude-fable-5.2` until you choose another.
@@ -164,31 +166,101 @@ about an unchanged selection does not send it again.
 
 ### Reading the ship
 
-The model is given one tool, `look`. It takes a path, which is a place and then
-row names, and returns what the columns and the inspector would show there. A
-row of a map can be named by its key before the listing has reached it. The
-model can use it up to eight times for one answer, and each place it read is
-listed in the answer. It is given nothing else: it
-cannot poke, run a query, kill a thread, clear a cache entry or listen to an
-event log, and it does not write the Hoon that is sent to the ship. Lookups are
-the same bounded requests the window makes. They go over a login of their own,
-so they neither move your selection nor wait behind what the window is loading,
-and they read the ship afresh. A model that cannot use tools answers from the
-selection alone, and the panel says so.
+The model is given three tools, and each use of one is listed in the answer:
+
+- `look` takes a path, which is a place and then row names, and returns what
+  the columns and the inspector would show there. A row of a map can be named
+  by its key before the listing has reached it. Where it ends at a list, map
+  or set, it also says what the other two tools can be asked there: how many
+  rows there are and what fields a row has.
+- `find` returns the rows of a list, map or set that pass tests on their
+  fields: a field `is` a value or is `not`, `has` some text in it, or is at
+  least (`min`) or at most (`max`) a value. Other fields can be shown with each
+  row found. "Which peers are dead" is `find` at `Peers` where `qos` is
+  `%dead`: one call, however many peers there are.
+- `tally` counts the rows of a list, map or set by what they hold at a field:
+  which union tags occur and how often, or how many subscriptions go to each
+  ship.
+
+The model does not write the Hoon that is sent to the ship, for these or for
+anything else. It names fields and writes values. A field's name is looked up
+here in the type the ship gave for the rows, and becomes a position in a row;
+where the field lies under a union there is one position for each case that
+has it. A value is read here the way a key typed into the filter is, and goes
+to the ship as a number, or as bytes for the ship to parse as a literal. What
+does not read as a value is refused before the ship is asked, and so is a
+value that is not of the field's kind, such as a duration given for a date.
+What runs on the ship is the same few arms every time: go through a run of
+rows, follow the positions, compare. A field named like a secret is neither
+searched, shown nor counted.
+
+The ship goes through 8,000 rows a request, or 400 where each row has to be
+fetched by a scry of its own, as each peer does. A search goes on from request
+to request until it has gone through every row, found as many rows as were
+asked for (50 unless the model asks for more, 200 at most) or taken twenty
+seconds, and says which. One that stopped early tells the model where, so
+that it can go on from there.
+
+A model can use tools in up to eight rounds for one answer. It is given
+nothing else: it cannot poke, run a query, kill a thread, clear a cache entry
+or listen to an event log. What the tools ask is bounded as what the window
+asks is. They go over a login of their own, so they neither move your
+selection nor wait behind what the window is loading, and they read the ship
+afresh. A model that cannot use tools answers from the selection alone, and
+the panel says so.
 
 What the model looked up for one question stays in the conversation for the
 next. Once a later question is asked it is cut to its first 300 characters, so
 that a long conversation does not grow, and cost more, with every lookup ever
 made. Changing the model keeps the questions and answers and drops the lookups.
 
+### Claude Code
+
+With Claude Code as the provider, each question starts `claude` signed in as
+you are, and what it answers is shown as it comes. It is given the three tools
+above as an MCP server, and the server it starts is this program again, with
+`--mcp`. That process holds nothing. It passes each call down a socket to the
+inspector you are using, which reads the ship over its own login and sends
+back the same text, with the same things withheld, that a hosted model would
+get. So neither the ship's address nor its code reaches Claude Code or anything
+it starts. The socket is in a folder only you can enter, and is there only
+while a question is being answered.
+
+As it comes, it has those three tools and no others: its own tools, skills
+and MCP servers are left out, and it runs in a temporary folder.
+
+*Run it as my own Claude Code*, in the settings, runs it as you would in a
+terminal, in a folder you choose. It then has that project's `CLAUDE.md`, your
+memory, your skills, your MCP servers and its own tools, along with the ship's.
+It can read the source of the agent whose state you are looking at, use a
+skill you wrote for reading Hoon, or check what it finds against notes it kept
+from other work. The lines above an answer then also name the other tools it
+used.
+
+The inspector allows it the three ship tools and nothing more. Everything else
+is decided by your own Claude Code settings: what they allow, it may do, and
+what would stop to ask you is refused, since there is no one to ask. The
+inspector never passes a flag that loosens its permissions.
+
+Turn this on knowing what it joins together. A ship's state holds text that
+other ships wrote: messages, group names, profile fields. With the tools alone
+such text can at worst mislead an answer. Run as your own, it reaches an
+assistant that can do whatever your settings allow without asking, in that
+folder and through your connectors. If those settings allow shell commands or
+network access freely, a message written to be read as an instruction has
+that much to work with. Claude Code is told that what the ship returns is
+data, which lowers the odds and does not remove them.
+
 ### What leaves your computer
 
 Nothing, until you ask something. Then the question, the selection, the
-documentation excerpt and, with OpenRouter, whatever the model looks up go to
-the chosen provider. Subscription CLIs receive the question, selection, and
-conversation through their existing local sign-in. The app does not pass them
-the ship login. Opening OpenRouter settings fetches its public model list;
-no key is sent for that.
+documentation excerpt and whatever the model looks up go to the chosen
+provider: to OpenRouter, or through Claude Code to its model provider. Codex
+and Antigravity receive the question, selection and conversation through
+their existing local sign-in. The app does not pass any CLI the ship login.
+Run as your own, Claude Code may also send what it reads wherever its other
+tools and MCP servers reach. Opening OpenRouter settings fetches its public
+model list; no key is sent for that.
 
 A short list of secrets is taken out of what is sent:
 
@@ -205,8 +277,10 @@ and it does not touch the content of messages. Anything else you select, or
 that the model reads, is sent as it appears.
 
 Part of what the model reads was written by other ships, and could be written
-to mislead it. The model can only read, so the worst such text can do is waste
-lookups or skew an answer. A link in an answer opens in a browser only if it
+to mislead it. With the inspector's tools alone the model can only read, so
+the worst such text can do is waste lookups or skew an answer. Claude Code run
+as your own can do more, as said [above](#claude-code). A link in an answer
+opens in a browser only if it
 leads to docs.urbit.org; any other is shown as text, with its address.
 
 ### Settings file
@@ -223,6 +297,14 @@ The provider, OpenRouter key, and model are kept in `settings.json`, readable on
 A `base_url` there points the assistant at another service that speaks the same
 chat-completions protocol, with streaming and tools, in place of
 `https://openrouter.ai/api/v1`. The key is then sent to that service.
+
+For Claude Code run as your own, `own_setup` is `true` and `folder` is where it
+runs, with a leading `~` for your home folder, which is also where it runs when
+none is given:
+
+```json
+{ "provider": "claude", "own_setup": true, "folder": "~/src/urbit" }
+```
 
 ## Why it does not lock up the ship
 
@@ -242,6 +324,10 @@ program that returns one bounded piece:
   that entry alone. What was typed is never sent as Hoon: its shape is read
   here, and an atom that is not text goes as the bytes typed, which the ship
   parses as a literal.
+- **Searches and counts in runs.** The assistant's `find` and `tally` lay a
+  map out as a list with a jet and go through a run of it per request. A row
+  costs the ship some 5 to 20 microseconds, so a run of 8,000 adds a tenth of a
+  second or so to the third of a second any request takes.
 - **Large atoms on demand.** Text and other big atoms load in 8 KB pages, only
   when selected.
 - **Types fetched once.** The type of a root is fetched on first open and kept;
@@ -279,8 +365,11 @@ Costs that remain:
   that every few seconds.
 - A column loaded over several pages is fetched again as one request the first
   time it is refreshed, up to 1,200 rows, and checked as one after that.
-- A probe's Hoon is capped at 3,000 characters, which also limits how long a
-  custom query can be.
+- A search or a count lays the whole map out again for every run, so going
+  through a very large one costs more per row than going through a small one.
+  Each row of `Peers` or `Chums` is a scry.
+- A probe's Hoon is capped at 3,600 characters, which also limits how long a
+  custom query can be, and how many tests one search can make.
 
 ## What the ship needs
 
@@ -320,6 +409,14 @@ the answer is printed, with what was looked up and what it cost; otherwise the
 window opens the panel and asks. Given more than once, it asks follow-ups in
 order. A picture waits for the answer unless `--impatient` is given.
 
+`--tool NAME ARGS` uses one of the assistant's tools with its arguments as JSON
+and prints what the model would be told, with no model involved:
+
+```bash
+ship-inspector --dump --tool tally '{"path": ["Peers"], "by": ["qos"]}'
+ship-inspector --dump --tool find '{"path": ["Peers"], "where": [{"at": ["qos"], "is": "%dead"}], "show": ["route"]}'
+```
+
 ## Source
 
 | File | Holds |
@@ -327,13 +424,15 @@ order. A picture waits for the answer unless `--impatient` is given.
 | `noun.rs`, `aura.rs` | Nouns, `jam` and `cue`, atom formatting by aura |
 | `wine.rs` | Types as the ship describes them, and reading a value by its type |
 | `probe.rs` | The Hoon sent to the ship |
-| `probe.hoon` | The arms a probe takes with it: pruning, paging, walking a map, finding a key |
+| `probe.hoon` | The arms a probe takes with it: pruning, paging, walking a map, finding a key, searching and counting rows |
 | `key.rs` | Reading a key typed into the filter |
 | `ship.rs` | Login, probes, pokes and subscriptions over Eyre |
 | `verb.rs` | The types of verb events |
 | `model.rs` | The tree of nodes, paging, refreshing, history, the worker thread, where the docs cover each node |
+| `model/query.rs` | The assistant's searches and counts: fields found in the rows' type, values read, runs asked for |
 | `docs.rs` | Fetching and reading pages of docs.urbit.org |
-| `chat.rs` | The assistant: the conversation, the OpenRouter client, the `look` tool, what is withheld |
+| `chat.rs` | The assistant: the conversation, the OpenRouter client, running the CLIs, the tools, what is withheld |
+| `bridge.rs` | The tools as an MCP server for Claude Code, and the socket its calls come down |
 | `settings.rs` | The settings file |
 | `fonts.rs` | Finding the system's interface and monospace fonts |
 | `ui.rs`, `ui/assist.rs`, `icons.rs` | The window; the assistant's panel and settings |
