@@ -26,8 +26,27 @@ window opens on a connect sheet. `--help` lists the rest, including `--theme`,
 `--select 'Apps|groups|State'` to open at a location, and `--insecure` for a
 certificate that cannot be verified.
 
-Developed and checked on Linux. Nothing in it is platform-specific, but the
-macOS and Windows builds have not been run.
+Developed on Linux and run on Apple silicon. The Windows build has not been
+run.
+
+## Releases
+
+Pushing a tag like `v0.1.0`, the version in `Cargo.toml` with a `v` before it,
+runs `.github/workflows/release.yml`. It builds for Linux x86_64 and for Apple
+silicon and publishes a GitHub release holding both, with their checksums:
+
+- `ship-inspector-0.1.0-linux-x86_64.tar.gz` holds the binary. It needs glibc
+  2.35 or newer.
+- `ship-inspector-0.1.0-macos-arm64.zip` holds `Ship Inspector.app`, signed
+  with Tlon's Developer ID certificate and notarized.
+
+Running the workflow by hand from the Actions tab builds the same two files and
+leaves them on the run, without publishing anything.
+
+The macOS job reads five repository secrets, named as the tlon-apps desktop
+build names them: `APPLE_CERTIFICATE_BASE64`, `APPLE_CERTIFICATE_PASSWORD`,
+`APPLE_ID`, `APPLE_ID_PASSWORD` and `APPLE_TEAM_ID`. It stops before building
+if one is missing.
 
 ## What it shows
 
