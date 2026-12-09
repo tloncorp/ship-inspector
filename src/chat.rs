@@ -387,7 +387,9 @@ fn tools() -> Value {
                         "description": format!(
                             "A place, then row names copied exactly from a listing, such as \
                              [\"Peers\", \"~zod\", \"qos\"] or [\"Apps\", \"chat\", \"State\"]. \
-                             Places: {PLACES}."
+                             An entry of a map or set can be named by its key, such as ~zod, \
+                             %chat or /sys/kelvin, when the listing says more rows are on the \
+                             ship: it is found without loading them. Places: {PLACES}."
                         ),
                     },
                     "more": {

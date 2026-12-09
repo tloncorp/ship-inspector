@@ -12,6 +12,7 @@
 //! uses and stays well under [`MAX_SOURCE`].
 
 use crate::aura;
+use crate::key::Key;
 use crate::wine::Axis;
 
 /// Longest probe we will send. A 64 KB query has been seen to crash vere.
@@ -66,6 +67,13 @@ pub enum Op {
         budget: u32,
         count: bool,
     },
+    /// The one entry of a map or set with this key, as a row of `Tree`. The
+    /// answer is 0 when there is none and 1 when the key could not be read.
+    Find {
+        key: Key,
+        pair: Option<(u32, u32)>,
+        budget: u32,
+    },
     /// A run of bytes out of a large atom.
     Bytes { offset: u64, len: u32 },
     /// The value itself, for answers known to be small.
@@ -100,12 +108,47 @@ const WK: &str = "++  wk  |=  [n=* c=@ m=@ d=?]  =|  o=(list [@ *])  =/  a=@  1 
 ?:  =(0 m.r)  r  \
 $(n s, a (peg a sa), c 0, o [[a -.n] o.r], m (dec m.r))";
 
+// The atom a literal's text stands for. The text is parsed, never evaluated.
+const RD: &str = "++  rd  |=(t=@ =+(c=(slay t) ?>(?=([~ %$ *] c) q.p.u.c)))";
+
+// The axis of the node of a treap that holds key `k`, or 0. `p` says the nodes
+// are pairs with the key at the head. `fd` goes down the way a map or a set is
+// ordered, which touches one node per level. `sc` looks at every node, for a
+// tree kept in another order, as a mop is.
+const FD: &str = "++  fd  |=  [n=* k=* p=?]  =/  a=@  1  \
+|-  ^-  @  \
+?@  n  0  \
+=/  i  ?:(p -<.n -.n)  \
+?:  =(k i)  a  \
+?:  (gor k i)  $(n +<.n, a (peg a 6))  \
+$(n +>.n, a (peg a 7))";
+const SC: &str = "++  sc  |=  [n=* k=* p=? a=@]  ^-  @  \
+?@  n  0  \
+?:  =(k ?:(p -<.n -.n))  a  \
+=/  l  $(n +<.n, a (peg a 6))  \
+?.  =(0 l)  l  \
+$(n +>.n, a (peg a 7))";
+
 #[derive(Default)]
 struct Arms {
     li: bool,
     se: bool,
     pr: bool,
     wk: bool,
+    rd: bool,
+    fd: bool,
+}
+
+/// A node's value `i` at axis `a`, cut down to a row.
+fn row(pair: &Option<(u32, u32)>, budget: u32) -> String {
+    match pair {
+        Some((key, value)) => format!(
+            "[a ?@(i [i 0] [p:(pr -.i {}) p:(pr +.i {})])]",
+            ud(*key as u64),
+            ud(*value as u64)
+        ),
+        None => format!("[a p:(pr i {})]", ud(budget as u64)),
+    }
 }
 
 /// The Hoon for `op` applied at `steps` inside the value of `expr`.
@@ -186,14 +229,7 @@ pub fn source(expr: &str, steps: &[Step], op: &Op) -> Result<String, String> {
                 Some(axis) => aura::ud(&axis.atom()),
                 None => "0".into(),
             };
-            let row = match pair {
-                Some((key, value)) => format!(
-                    "[a ?@(i [i 0] [p:(pr -.i {}) p:(pr +.i {})])]",
-                    ud(*key as u64),
-                    ud(*value as u64)
-                ),
-                None => format!("[a p:(pr i {})]", ud(*budget as u64)),
-            };
+            let row = row(pair, *budget);
             let size = if *count {
                 arms.se = true;
                 "~(wyt in (se n))"
@@ -204,6 +240,20 @@ pub fn source(expr: &str, steps: &[Step], op: &Op) -> Result<String, String> {
                 "=+(n={at} [{size} (turn o:(wk n {cursor} {} {}) |=([a=@ i=*] {row}))])",
                 ud(*limit as u64),
                 if *descending { "&" } else { "|" }
+            )
+        }
+        Op::Find { key, pair, budget } => {
+            arms.pr = true;
+            arms.fd = true;
+            arms.rd = key.has_literals();
+            let paired = if pair.is_some() { "&" } else { "|" };
+            // A literal the ship cannot read crashes `rd`, and `mule` catches it.
+            format!(
+                "=+(n={at} =+(k=(mule |.({})) ?:(?=(%| -.k) 1 \
+                 =+(a=(fd n p.k {paired}) =+(a=?:(=(0 a) (sc n p.k {paired} 1) a) \
+                 ?:(=(0 a) 0 =+(i=.*(n [0 (peg a 2)]) {})))))))",
+                key.hoon("rd"),
+                row(pair, *budget)
             )
         }
         Op::Bytes { offset, len } => {
@@ -217,10 +267,18 @@ pub fn source(expr: &str, steps: &[Step], op: &Op) -> Result<String, String> {
     out.push_str(expr.trim());
     // A newline, so a trailing comment in a hand-written expression ends here.
     out.push('\n');
-    let chosen: Vec<&str> = [(arms.li, LI), (arms.se, SE), (arms.pr, PR), (arms.wk, WK)]
-        .into_iter()
-        .filter_map(|(used, arm)| used.then_some(arm))
-        .collect();
+    let chosen: Vec<&str> = [
+        (arms.li, LI),
+        (arms.se, SE),
+        (arms.pr, PR),
+        (arms.wk, WK),
+        (arms.rd, RD),
+        (arms.fd, FD),
+        (arms.fd, SC),
+    ]
+    .into_iter()
+    .filter_map(|(used, arm)| used.then_some(arm))
+    .collect();
     if chosen.is_empty() {
         out.push_str(&format!("`(list @ux)`(rip 7 (jam {body}))"));
     } else {
@@ -321,6 +379,26 @@ mod tests {
         assert!(src.contains("++  li"));
         assert!(src.contains("++  pr"));
         assert!(!src.contains("++  wk"));
+    }
+
+    #[test]
+    fn a_lookup_carries_only_what_it_uses() {
+        let find = |text: &str| {
+            let op = Op::Find {
+                key: crate::key::read(text, crate::key::Hint::None).unwrap(),
+                pair: Some((8, 8)),
+                budget: 8,
+            };
+            source("-", &[], &op).unwrap()
+        };
+        let src = find("[~zod %chat]");
+        assert!(
+            src.contains("(mule |.([(rd 0x646f.7a7e) 0x7461.6863]))"),
+            "{src}"
+        );
+        assert!(src.contains("++  rd") && src.contains("++  fd") && src.contains("++  sc"));
+        assert!(!src.contains("++  wk"));
+        assert!(!find("%chat").contains("++  rd"));
     }
 
     #[test]

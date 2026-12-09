@@ -681,6 +681,26 @@ impl App {
         self.confirm = None;
     }
 
+    /// What the rows of the last column are inside.
+    fn last_parent(&self) -> NodeId {
+        self.model
+            .column_parent(self.model.columns().saturating_sub(1))
+    }
+
+    /// Once a typed key has been found, the filter has done its work.
+    fn jumped(&mut self) {
+        if self.model.jumped.take() == Some(true) {
+            self.filter.clear();
+            self.after_change();
+            if let Some(col) = self.model.path.len().checked_sub(1) {
+                let found = self.model.path[col];
+                if let Some(row) = self.rows(col).iter().position(|&id| id == found) {
+                    self.ensure = Some((col, row));
+                }
+            }
+        }
+    }
+
     fn keys(&mut self, ctx: &egui::Context) {
         let typing = ctx.text_edit_focused();
         let pressed = |key: Key| ctx.input(|i| i.key_pressed(key));
@@ -1116,13 +1136,21 @@ impl App {
         );
         // The padding goes in the frame: a field with a frame of its own
         // takes no margin.
+        let keyed = self.model.keyed(self.last_parent());
         let edit = egui::TextEdit::singleline(&mut self.filter)
-            .hint_text("Filter")
+            .hint_text(if keyed { "Filter or key" } else { "Filter" })
             .frame(Frame::NONE.inner_margin(Margin::symmetric(0, 4)))
             .desired_width(edit_rect.width());
         let response = ui.put(edit_rect, edit);
         if std::mem::take(&mut self.focus_search) {
             response.request_focus();
+        }
+        // Return takes what was typed as a key of the map or set in the last
+        // column, which finds an entry that is not among the rows loaded.
+        if response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+            self.model
+                .jump(self.model.columns().saturating_sub(1), &self.filter);
+            self.jumped();
         }
         if response.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
             self.filter.clear();
@@ -1721,13 +1749,14 @@ impl App {
         let rect = ui.max_rect();
         ui.painter()
             .hline(rect.x_range(), rect.top(), Stroke::new(1.0, pal.separator));
-        let folder = self
-            .model
-            .column_parent(self.model.columns().saturating_sub(1));
+        let folder = self.last_parent();
         let mut text = self.model.status(folder);
         if !self.filter.trim().is_empty() {
             let shown = self.rows(self.model.columns().saturating_sub(1)).len();
             text = format!("{shown} shown of {text}");
+            if self.model.keyed(folder) {
+                text.push_str("   ·   Return finds this key on the ship");
+            }
         }
         if let Some(cost) = &self.model.last {
             if !text.is_empty() {
@@ -1803,6 +1832,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.model.pump();
+        self.jumped();
         self.pal = Palette::of(ui.visuals().dark_mode);
         let pal = self.pal;
         if !self.model.online() {

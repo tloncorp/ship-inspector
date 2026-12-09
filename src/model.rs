@@ -15,6 +15,7 @@ use serde_json::{json, Value as Json};
 
 use crate::aura;
 use crate::docs::Topic;
+use crate::key::{self, Hint};
 use crate::noun::Noun;
 use crate::probe::{self, Count, FieldAsk, Op, Step};
 use crate::ship::{Cost, Ship, HOST};
@@ -239,6 +240,8 @@ pub enum Kids {
         total: Option<u64>,
         more: Option<More>,
         loading_more: bool,
+        /// How many rows at the front were found by key, ahead of the walk.
+        strays: usize,
     },
     Failed(String),
 }
@@ -363,6 +366,11 @@ enum JobKind {
     Tree {
         first: bool,
     },
+    /// `typed` when the key came from the search field, not from a walk.
+    Find {
+        text: String,
+        typed: bool,
+    },
     Bytes,
     Poke {
         done: String,
@@ -421,6 +429,8 @@ pub struct Model {
     pub last: Option<Cost>,
     pub requests: u64,
     pub notice: Option<(String, bool)>,
+    /// Whether a typed key was found, once that is known.
+    pub jumped: Option<bool>,
     capes: HashMap<(String, String), (u64, Arc<Cape>)>,
     walk: Option<VecDeque<String>>,
     history: Vec<Spot>,
@@ -542,6 +552,7 @@ impl Model {
             last: None,
             requests: 0,
             notice: None,
+            jumped: None,
             capes: HashMap::new(),
             walk: None,
             history: Vec::new(),
@@ -965,6 +976,14 @@ impl Model {
     fn fail(&mut self, node: NodeId, kind: &JobKind, err: String) {
         match kind {
             JobKind::Poke { .. } => self.notice = Some((err, true)),
+            JobKind::Find { typed, .. } => {
+                // A walk waiting on this key would ask again.
+                self.walk = None;
+                if *typed {
+                    self.jumped = Some(false);
+                }
+                self.notice = Some((err, true));
+            }
             JobKind::Bytes => {
                 if let Some(blob) = self.value_mut(node).and_then(|v| v.blob.as_mut()) {
                     blob.loading = false;
@@ -1014,6 +1033,7 @@ impl Model {
             JobKind::Fields { fields } => self.on_fields(node, fields, &noun),
             JobKind::List { offset } => self.on_list(node, offset, &noun),
             JobKind::Tree { first } => self.on_tree(node, first, &noun),
+            JobKind::Find { text, typed } => self.on_find(node, &text, typed, &noun),
             JobKind::Bytes => self.on_bytes(node, &noun),
             JobKind::Poke { done } => {
                 self.notice = Some((done, false));
@@ -1220,6 +1240,7 @@ impl Model {
                     total: None,
                     more: None,
                     loading_more: false,
+                    strays: 0,
                 };
             }
             ids.push(app);
@@ -1230,6 +1251,7 @@ impl Model {
             total,
             more: None,
             loading_more: false,
+            strays: 0,
         };
         Ok(())
     }
@@ -1348,6 +1370,7 @@ impl Model {
             total,
             more,
             loading_more: false,
+            strays: 0,
         };
     }
 
@@ -1494,11 +1517,20 @@ impl Model {
             };
             seeds.extend(tree_seed(&node, &entry, axis, item));
         }
+        let (mut ids, known, strays) =
+            match std::mem::replace(&mut self.nodes[id].kids, Kids::Unloaded) {
+                Kids::Loaded {
+                    ids, total, strays, ..
+                } if !first => (ids, total, strays),
+                _ => (Vec::new(), None, 0),
+            };
+        // The walk comes to the rows that were found by key in its own time.
+        seeds.retain(|seed| {
+            !ids[..strays]
+                .iter()
+                .any(|&row| self.at_step(row, &seed.step))
+        });
         let fresh = self.grow(id, seeds);
-        let (mut ids, known) = match std::mem::replace(&mut self.nodes[id].kids, Kids::Unloaded) {
-            Kids::Loaded { ids, total, .. } if !first => (ids, total),
-            _ => (Vec::new(), None),
-        };
         let total = if first { size.as_u64() } else { known };
         let got_any = !fresh.is_empty();
         ids.extend(fresh);
@@ -1515,7 +1547,164 @@ impl Model {
             self.set_count(id, total);
         }
         self.set_loaded(id, ids, total, more);
+        if let Kids::Loaded { strays: kept, .. } = &mut self.nodes[id].kids {
+            *kept = strays;
+        }
         Ok(())
+    }
+
+    fn at_step(&self, row: NodeId, step: &Step) -> bool {
+        self.value(row)
+            .is_some_and(|v| v.steps.last() == Some(step))
+    }
+
+    /// Whether rows under this node are entries with keys: a map's or a set's.
+    pub fn keyed(&self, id: NodeId) -> bool {
+        self.value(id)
+            .is_some_and(|v| matches!(v.body().kind, Kind::Map | Kind::Set))
+    }
+
+    fn seeking(&self, id: NodeId) -> bool {
+        self.flying
+            .iter()
+            .chain(&self.queue)
+            .any(|job| job.node == id && matches!(job.kind, JobKind::Find { .. }))
+    }
+
+    /// Ask the ship for the entry of `id` with the key written as `text`.
+    /// Returns whether a request went out.
+    fn find(&mut self, id: NodeId, text: &str, typed: bool) -> bool {
+        if !self.keyed(id) || !matches!(self.nodes[id].kids, Kids::Loaded { .. }) {
+            return false;
+        }
+        let Some(body) = self.value(id).map(ValueNode::body) else {
+            return false;
+        };
+        let cape = &body.root.cape;
+        let node = cape.item(&body.seen);
+        let entry = cape.entry(&node);
+        let hint = key_hint(cape, entry.as_ref().map_or(&node, |(key, _)| key));
+        let key = match key::read(text, hint) {
+            Ok(key) => key,
+            Err(err) => {
+                if typed {
+                    self.notice = Some((format!("That is not a key: {err}"), true));
+                    self.jumped = Some(false);
+                }
+                return false;
+            }
+        };
+        let op = Op::Find {
+            key,
+            pair: entry.is_some().then_some((KEY_BUDGET, VALUE_BUDGET)),
+            budget: ITEM_BUDGET,
+        };
+        let (spec, base) = (body.root.spec.clone(), body.base());
+        let kind = JobKind::Find {
+            text: text.to_string(),
+            typed,
+        };
+        self.probe(id, kind, &spec, &base, &op);
+        true
+    }
+
+    fn on_find(&mut self, id: NodeId, text: &str, typed: bool, noun: &Noun) -> Result<(), String> {
+        let walking = !typed
+            && self.selected() == id
+            && self
+                .walk
+                .as_ref()
+                .and_then(|walk| walk.front())
+                .map(String::as_str)
+                == Some(text);
+        let (node, entry) = {
+            let body = self.value(id).ok_or("find: not a value")?.body();
+            let node = body.root.cape.item(&body.seen);
+            let entry = body.root.cape.entry(&node);
+            (node, entry)
+        };
+        let Some((axis, rest)) = noun.pair() else {
+            if typed {
+                // Not finding something is an answer, not a failure.
+                self.notice = Some(match (noun.as_u64(), &entry) {
+                    (Some(1), _) => (format!("“{text}” could not be read as a key"), true),
+                    (_, Some(_)) => (format!("No entry here has the key {text}"), false),
+                    (_, None) => (format!("No item here is {text}"), false),
+                });
+                self.jumped = Some(false);
+            } else if walking {
+                self.walk = None;
+            }
+            return Ok(());
+        };
+        let axis = axis
+            .atom()
+            .and_then(Axis::from_atom)
+            .ok_or("find: bad axis")?;
+        let item = match &entry {
+            Some(_) => {
+                let (k, v) = rest.pair().ok_or("find: bad pair")?;
+                P::Cell(Arc::new(P::from_noun(k)), Arc::new(P::from_noun(v)))
+            }
+            None => P::from_noun(rest),
+        };
+        let seed = tree_seed(&node, &entry, axis, item).ok_or("find: bad entry")?;
+        let known = self
+            .children(id)
+            .iter()
+            .copied()
+            .find(|&row| self.at_step(row, &seed.step));
+        let row = match known {
+            Some(row) => row,
+            None => {
+                let row = *self.grow(id, vec![seed]).first().ok_or("find: no row")?;
+                if let Kids::Loaded { ids, strays, .. } = &mut self.nodes[id].kids {
+                    ids.insert(0, row);
+                    *strays += 1;
+                }
+                row
+            }
+        };
+        if typed {
+            let col = match self.path.iter().position(|&at| at == id) {
+                Some(at) => Some(at + 1),
+                None => (self.place == id).then_some(0),
+            };
+            if let Some(col) = col {
+                self.select(col, row);
+                self.jumped = Some(true);
+            }
+        } else if walking {
+            if let Some(walk) = &mut self.walk {
+                walk.pop_front();
+            }
+            self.path.push(row);
+            self.expand(row);
+        }
+        Ok(())
+    }
+
+    /// Select the entry in column `col` whose key is written as `text`,
+    /// asking the ship for it if it is not among the rows loaded.
+    pub fn jump(&mut self, col: usize, text: &str) {
+        let (parent, text) = (self.column_parent(col), text.trim());
+        if text.is_empty() || !self.keyed(parent) || self.seeking(parent) {
+            return;
+        }
+        let named = self
+            .children(parent)
+            .iter()
+            .copied()
+            .find(|&row| self.nodes[row].title() == text);
+        match named {
+            Some(row) => {
+                self.select(col, row);
+                self.jumped = Some(true);
+            }
+            None => {
+                self.find(parent, text, true);
+            }
+        }
     }
 
     fn set_count(&mut self, id: NodeId, total: u64) {
@@ -1666,6 +1855,7 @@ impl Model {
             total: None,
             more: None,
             loading_more: false,
+            strays: 0,
         };
         let _ = self.tx.send(Request::Follow {
             node: id,
@@ -1915,6 +2105,13 @@ impl Model {
                             self.expand(child);
                         }
                         None => {
+                            // More of a map is on the ship than is loaded, and
+                            // the name may be the key of an entry out there.
+                            let partly =
+                                matches!(self.nodes[at].kids, Kids::Loaded { more: Some(_), .. });
+                            if self.seeking(at) || (partly && self.find(at, &name, false)) {
+                                return;
+                            }
                             // A live log fills in as things happen, so the
                             // row may yet arrive.
                             if !matches!(self.nodes[at].what, What::Events { live: Some(_), .. }) {
@@ -2568,6 +2765,24 @@ fn tree_seed(
             index: None,
         }),
     }
+}
+
+/// What a key's type says about how it may be typed.
+fn key_hint(cape: &Cape, wine: &Wine) -> Hint {
+    let mut wine = wine;
+    for _ in 0..16 {
+        match wine {
+            Wine::Face(_, w) | Wine::Name(w) => wine = w,
+            Wine::Stop(n) => match cape.stops.get(n) {
+                Some(w) => wine = w,
+                None => return Hint::None,
+            },
+            Wine::Mato(a) if aura::is_text(a) => return Hint::Text,
+            Wine::Mato(a) if aura::root(a) == "p" => return Hint::Ship,
+            _ => return Hint::None,
+        }
+    }
+    Hint::None
 }
 
 /// Whether a field's type alone says it is a list or a tree worth counting.

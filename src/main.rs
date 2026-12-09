@@ -5,6 +5,7 @@ mod chat;
 mod docs;
 mod fonts;
 mod icons;
+mod key;
 mod model;
 mod noun;
 mod probe;
