@@ -1,6 +1,7 @@
 //! A native inspector for a running Urbit ship, in the manner of Finder.
 
 mod aura;
+mod bridge;
 mod chat;
 mod docs;
 mod fonts;
@@ -53,6 +54,9 @@ OPTIONS:
     --ask TEXT       Put a question about the selection to the assistant: the
                      window opens the chat with it; with --dump the answer
                      is printed. Given again, it asks a follow-up.
+    --tool NAME ARGS With --dump: use one of the assistant's tools (look, find,
+                     tally) with ARGS, its arguments as JSON, and print what
+                     the assistant would be told. Nothing else is printed.
     --screenshot F   Save a PNG of the window to F once it has loaded, and
                      the assistant has answered, and exit
     --wait SECONDS   With --screenshot: wait this long after loading first
@@ -62,6 +66,10 @@ OPTIONS:
                      given, each once the window has come to rest.
     --impatient      With --screenshot: do not wait for the assistant to
                      finish an answer before clicking, typing or the picture
+    --mcp SOCKET     Serve the assistant's tools to a command-line assistant
+                     over standard input and output, passing each call to the
+                     inspector listening at SOCKET. The inspector starts this
+                     itself; it is not for use by hand.
     -h, --help       Show this help
 ";
 
@@ -83,6 +91,7 @@ pub struct Options {
     pub no_inspector: bool,
     pub no_docs: bool,
     pub ask: Vec<String>,
+    pub tool: Option<(String, String)>,
     pub screenshot: Option<String>,
     pub wait: f32,
     pub acts: Vec<Act>,
@@ -131,6 +140,7 @@ fn options() -> Result<Options, String> {
             "--no-inspector" => options.no_inspector = true,
             "--no-docs" => options.no_docs = true,
             "--ask" => options.ask.push(value("--ask")?),
+            "--tool" => options.tool = Some((value("--tool")?, value("--tool")?)),
             "--screenshot" => options.screenshot = Some(value("--screenshot")?),
             "--wait" => {
                 options.wait = value("--wait")?
@@ -178,6 +188,17 @@ fn dump(options: &Options) -> Result<(), String> {
         .code
         .clone()
         .ok_or("--dump needs --code or $SHIP_CODE")?;
+    if let Some((name, arguments)) = &options.tool {
+        let login = chat::Login {
+            url,
+            code,
+            insecure: options.insecure,
+        };
+        // A tool that cannot do as asked says why, and that is its answer.
+        let said = chat::try_tool(login, name, arguments).unwrap_or_else(|why| why);
+        println!("{}", said.trim_end());
+        return Ok(());
+    }
     let mut model = Model::new(Arc::new(|| {}));
     model.connect(&url, &code, options.insecure);
     settle(&mut model)?;
@@ -255,6 +276,7 @@ fn ask(model: &Model, login: chat::Login, questions: &[String]) -> Result<(), St
             model: settings.model.clone(),
             messages: talk.ask(&ship, chat::snapshot(model), None, text),
             tools,
+            own: settings.own_folder(),
             login: login.clone(),
             stop: Arc::new(AtomicBool::new(false)),
         });
@@ -265,8 +287,8 @@ fn ask(model: &Model, login: chat::Login, questions: &[String]) -> Result<(), St
                     print!("{text}");
                     let _ = std::io::stdout().flush();
                 }
-                Some((_, chat::Event::Look(path))) => {
-                    println!("\n   [looked at {}]", path.join(" › "));
+                Some((_, chat::Event::Look(verb, path))) => {
+                    println!("\n   [{} {}]", verb.to_lowercase(), path.join(" › "));
                 }
                 Some((_, chat::Event::Blind)) => {
                     println!("   [this model cannot read the ship]");
@@ -289,6 +311,20 @@ fn ask(model: &Model, login: chat::Login, questions: &[String]) -> Result<(), St
 }
 
 fn main() {
+    // Started by a command-line assistant, to reach the inspector that is
+    // running: no window, and no ship of its own.
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--mcp") {
+        let served = match args.next() {
+            Some(socket) => bridge::serve(&socket, &chat::tools()),
+            None => Err("--mcp needs a socket".into()),
+        };
+        if let Err(err) = served {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let options = match options() {
         Ok(options) => options,
         Err(err) => {

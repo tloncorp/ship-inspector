@@ -28,7 +28,7 @@ enum Part {
         blocks: Vec<Block>,
     },
     /// A part of the ship the model read.
-    Look(Vec<String>),
+    Look(&'static str, Vec<String>),
     Note(&'static str),
 }
 
@@ -57,6 +57,8 @@ struct Dialog {
     provider: Provider,
     key: String,
     model: String,
+    own_setup: bool,
+    folder: String,
     /// The model has been typed in, so the list shows what matches it.
     searching: bool,
     /// Scroll the list to the model chosen.
@@ -175,7 +177,7 @@ impl Chat {
                     raw: text,
                 }),
             },
-            Event::Look(path) => parts.push(Part::Look(path)),
+            Event::Look(verb, path) => parts.push(Part::Look(verb, path)),
             Event::Blind => {
                 parts.push(Part::Note(BLIND));
                 self.blind = Some(self.settings.model.clone());
@@ -196,7 +198,7 @@ impl Chat {
     /// Whether to offer the model the ship to read.
     fn tools(&self) -> bool {
         if self.settings.provider != Provider::OpenRouter {
-            return false;
+            return self.settings.provider.has_tools();
         }
         let model = &self.settings.model;
         if self.blind.as_ref() == Some(model) {
@@ -329,6 +331,7 @@ impl App {
             model: chat.settings.model.clone(),
             messages,
             tools: chat.tools(),
+            own: chat.settings.own_folder(),
             login: chat::Login {
                 url: self.url.clone(),
                 code: self.code.clone(),
@@ -374,6 +377,8 @@ impl App {
             provider: chat.settings.provider,
             key: chat.settings.key.clone(),
             model: chat.settings.model.clone(),
+            own_setup: chat.settings.own_setup,
+            folder: chat.settings.folder.clone(),
             searching: false,
             reveal: true,
         });
@@ -599,13 +604,14 @@ impl App {
                         *wish = Some(Wish::Open(href));
                     }
                 }
-                Part::Look(path) => {
+                Part::Look(verb, path) => {
                     if looked {
                         ui.add_space(-5.0);
                     }
                     let width = ui.available_width();
                     let path = path.join(" › ");
-                    let parts = [("Looked at ", pal.dim), (path.as_str(), pal.dim)];
+                    let verb = format!("{verb} ");
+                    let parts = [(verb.as_str(), pal.dim), (path.as_str(), pal.dim)];
                     let text = Self::line(ui, &parts, 11.5, width - 18.0);
                     let (row, _) = ui.allocate_exact_size(vec2(width, 16.0), Sense::hover());
                     let mid = row.center().y;
@@ -623,7 +629,7 @@ impl App {
                 }
                 Part::Note(text) => small(ui, text, pal.dim),
             }
-            looked = matches!(part, Part::Look(_));
+            looked = matches!(part, Part::Look(..));
         }
         match outcome {
             Outcome::Writing => {
@@ -865,6 +871,47 @@ impl App {
                     "Prices are dollars for a million tokens, in / out.",
                     pal.faint,
                 );
+                } else if dialog.provider.has_setup() {
+                    note(
+                        ui,
+                        "Claude Code reads the ship with the inspector's tools, as a hosted model does. Sign in to it first.",
+                        pal.dim,
+                    );
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut dialog.own_setup,
+                        RichText::new("Run it as my own Claude Code").color(pal.text),
+                    );
+                    if dialog.own_setup {
+                        note(
+                            ui,
+                            "It runs in the folder below with that project's instructions, your memory, skills, connectors and tools, under the permissions your settings give it. Nothing more is allowed, and what would ask you is refused.",
+                            pal.dim,
+                        );
+                        caption(ui, "Folder");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut dialog.folder)
+                                .hint_text("~ (your home folder)")
+                                .desired_width(f32::INFINITY)
+                                .margin(Margin::symmetric(8, 6)),
+                        );
+                        let chosen = Settings {
+                            provider: dialog.provider,
+                            own_setup: true,
+                            folder: dialog.folder.clone(),
+                            ..Settings::default()
+                        };
+                        if !chosen.own_folder().is_some_and(|folder| folder.is_dir()) {
+                            note(ui, "There is no such folder.", pal.danger);
+                        }
+                        note(
+                            ui,
+                            "A ship holds text that other ships wrote. With this on, that text reaches an assistant that can do, without asking, whatever your Claude Code settings allow.",
+                            pal.text,
+                        );
+                    } else {
+                        note(ui, "Otherwise it has those tools and no others.", pal.dim);
+                    }
                 } else {
                     note(ui, "The CLI can answer from the selected ship data, but cannot look up other parts of the ship. Sign in to the chosen CLI first.", pal.dim);
                 }
@@ -872,10 +919,10 @@ impl App {
 
                 note(
                     ui,
-                    if dialog.provider == Provider::OpenRouter {
-                        "Your questions and selected ship data go to OpenRouter and its model provider. Known keys and login sessions are withheld; other selected data is sent."
-                    } else {
-                        "Your questions and selected ship data go through the selected CLI to its model provider. Known keys and login sessions are withheld; other selected data is sent."
+                    match dialog.provider {
+                        Provider::OpenRouter => "Your questions and selected ship data go to OpenRouter and its model provider. Known keys and login sessions are withheld; other selected data is sent.",
+                        Provider::Claude => "Your questions, and what the assistant reads of the ship, go through Claude Code to its model provider. Known keys and login sessions are withheld; other data it reads is sent.",
+                        _ => "Your questions and selected ship data go through the selected CLI to its model provider. Known keys and login sessions are withheld; other selected data is sent.",
                     },
                     pal.dim,
                 );
@@ -1000,7 +1047,13 @@ impl App {
             "" => DEFAULT_MODEL.to_string(),
             model => model.to_string(),
         };
-        if model != self.chat.settings.model || dialog.provider != self.chat.settings.provider {
+        let settings = &self.chat.settings;
+        let folder = dialog.folder.trim().to_string();
+        if model != settings.model
+            || dialog.provider != settings.provider
+            || dialog.own_setup != settings.own_setup
+            || folder != settings.folder
+        {
             self.chat.stop();
             self.chat.talk.hand_over();
             self.chat.blind = None;
@@ -1008,6 +1061,8 @@ impl App {
         self.chat.settings.key = key_in(&dialog.key);
         self.chat.settings.provider = dialog.provider;
         self.chat.settings.model = model;
+        self.chat.settings.own_setup = dialog.own_setup;
+        self.chat.settings.folder = folder;
         if let Err(err) = self.chat.settings.save() {
             let text = format!("The settings could not be saved: {err}");
             self.toast = Some((text, true, Instant::now()));

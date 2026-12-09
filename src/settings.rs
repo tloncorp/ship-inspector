@@ -32,6 +32,15 @@ impl Provider {
             Self::Antigravity => "antigravity",
         }
     }
+    /// Whether this is a command-line assistant that reads the ship with
+    /// the inspector's tools.
+    pub fn has_tools(self) -> bool {
+        matches!(self, Self::OpenRouter | Self::Claude)
+    }
+    /// Whether it has a setup of the user's own that it can be run with.
+    pub fn has_setup(self) -> bool {
+        matches!(self, Self::Claude)
+    }
     fn from_id(id: &str) -> Self {
         match id {
             "codex" => Self::Codex,
@@ -70,6 +79,12 @@ pub struct Settings {
     /// Another service that speaks the same protocol, in place of OpenRouter.
     /// There is no field for it in the window; it is set in the file.
     pub base: Option<String>,
+    /// Run a command-line assistant as the user runs it: with its own
+    /// instructions, memory, skills and tools, and not shut off from them.
+    pub own_setup: bool,
+    /// The folder to run it in, whose project it then takes itself to be in.
+    /// Empty for the home folder.
+    pub folder: String,
 }
 
 impl Default for Settings {
@@ -79,6 +94,8 @@ impl Default for Settings {
             key: String::new(),
             model: DEFAULT_MODEL.to_string(),
             base: None,
+            own_setup: false,
+            folder: String::new(),
         }
     }
 }
@@ -121,6 +138,8 @@ impl Settings {
             key: key_in(&field("openrouter_key").unwrap_or_default()),
             model: field("model").unwrap_or_else(|| DEFAULT_MODEL.to_string()),
             base: field("base_url"),
+            own_setup: value["own_setup"].as_bool().unwrap_or(false),
+            folder: field("folder").unwrap_or_default(),
         }
     }
 
@@ -128,6 +147,12 @@ impl Settings {
         let mut value = json!({ "provider": self.provider.id(), "openrouter_key": self.key, "model": self.model });
         if let Some(base) = &self.base {
             value["base_url"] = json!(base);
+        }
+        if self.own_setup {
+            value["own_setup"] = json!(true);
+        }
+        if !self.folder.trim().is_empty() {
+            value["folder"] = json!(self.folder.trim());
         }
         format!("{value:#}\n")
     }
@@ -179,6 +204,21 @@ impl Settings {
         self.base.as_deref().unwrap_or(OPENROUTER)
     }
 
+    /// Where a command-line assistant is to run as the user's own, if it
+    /// is to: the folder chosen, with a leading `~` read as home, or home.
+    pub fn own_folder(&self) -> Option<PathBuf> {
+        if !self.own_setup || !self.provider.has_setup() {
+            return None;
+        }
+        let home = || std::env::var_os("HOME").map(PathBuf::from);
+        let folder = self.folder.trim();
+        match folder.strip_prefix('~') {
+            _ if folder.is_empty() => home().or_else(|| Some(std::env::temp_dir())),
+            Some(rest) => Some(home()?.join(rest.trim_start_matches('/'))),
+            None => Some(PathBuf::from(folder)),
+        }
+    }
+
     /// Whether `key` is one OpenRouter would turn away unread: it answers a
     /// key of the wrong shape with "Missing Authentication header", which
     /// says nothing of what is wrong.
@@ -201,8 +241,25 @@ mod tests {
             key: "sk-or-test".into(),
             model: "some/model".into(),
             base: Some("http://localhost:1/v1".into()),
+            own_setup: true,
+            folder: "~/src/urbit".into(),
         };
         assert_eq!(Settings::read(&settings.write()), settings);
+    }
+
+    #[test]
+    fn an_assistant_runs_as_the_users_own_only_when_asked() {
+        let mut settings = Settings {
+            provider: Provider::Claude,
+            folder: "/srv/ship".into(),
+            ..Settings::default()
+        };
+        assert_eq!(settings.own_folder(), None);
+        settings.own_setup = true;
+        assert_eq!(settings.own_folder(), Some(PathBuf::from("/srv/ship")));
+        // A hosted model has no setup to run with.
+        settings.provider = Provider::OpenRouter;
+        assert_eq!(settings.own_folder(), None);
     }
 
     #[test]

@@ -22,6 +22,10 @@ use crate::ship::{Cost, Ship, HOST};
 use crate::verb;
 use crate::wine::{byte_size, compare, Axis, Cape, Field, Kind, Seen, Wine, P};
 
+mod query;
+
+pub use query::{FindAsk, TestAsk};
+
 pub type NodeId = usize;
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -406,6 +410,9 @@ enum JobKind {
         round: u32,
         inner: Box<JobKind>,
     },
+    /// A question whose answer goes to whoever is waiting for it, and not
+    /// into the tree.
+    Raw,
 }
 
 struct Job {
@@ -524,6 +531,8 @@ pub struct Model {
     /// Whether a typed key was found, once that is known.
     pub jumped: Option<bool>,
     capes: HashMap<(String, String), (u64, Arc<Cape>)>,
+    /// What the ship said to each `Raw` question, until it is collected.
+    answers: HashMap<u64, Result<Noun, String>>,
     walk: Option<VecDeque<String>>,
     sweep: Option<Sweep>,
     /// Counts refreshes, so a row can say which one last changed it.
@@ -659,6 +668,7 @@ impl Model {
             notice: None,
             jumped: None,
             capes: HashMap::new(),
+            answers: HashMap::new(),
             walk: None,
             sweep: None,
             round: 0,
@@ -1152,6 +1162,10 @@ impl Model {
     }
 
     fn finish(&mut self, job: Job, result: Result<Noun, String>) {
+        if matches!(job.kind, JobKind::Raw) {
+            self.answers.insert(job.ticket, result);
+            return;
+        }
         let node = job.node;
         if self.nodes[node].gen != job.gen || matches!(self.nodes[node].what, What::Gone) {
             if matches!(job.kind, JobKind::Check { round, .. } if round == self.round) {
@@ -1240,6 +1254,7 @@ impl Model {
                 Ok(())
             }
             JobKind::Check { .. } => Err("a check inside a check".into()),
+            JobKind::Raw => Err("an answer that was for someone waiting".into()),
         };
         if let Err(err) = outcome {
             self.nodes[node].kids = Kids::Failed(format!("unexpected answer from the ship: {err}"));
