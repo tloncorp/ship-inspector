@@ -283,6 +283,8 @@ pub enum Glyph {
     /// An arrow pointing up: send.
     Send,
     Stop,
+    /// A pulse: keep checking the ship for changes.
+    Live,
 }
 
 pub fn glyph(painter: &Painter, glyph: Glyph, rect: Rect, color: Color32) {
@@ -393,6 +395,14 @@ pub fn glyph(painter: &Painter, glyph: Glyph, rect: Rect, color: Color32) {
         Glyph::Stop => {
             painter.rect_filled(g.rect(4.0, 4.0, 8.0, 8.0), g.radius(1.6), color);
         }
+        Glyph::Live => line(&[
+            (1.5, 8.5),
+            (4.8, 8.5),
+            (6.6, 3.6),
+            (9.4, 13.0),
+            (11.2, 8.5),
+            (14.5, 8.5),
+        ]),
     }
 }
 

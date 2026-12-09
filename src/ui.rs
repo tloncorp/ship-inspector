@@ -42,6 +42,8 @@ struct Palette {
     hover: Color32,
     field: Color32,
     danger: Color32,
+    /// Marks a row the last refresh found changed.
+    changed: Color32,
     ink: Ink,
 }
 
@@ -64,6 +66,7 @@ impl Palette {
                 hover: rgb(58, 58, 60),
                 field: rgb(42, 42, 44),
                 danger: rgb(255, 105, 97),
+                changed: rgb(255, 176, 46),
                 ink: Ink {
                     blue: rgb(64, 156, 240),
                     blue_dark: rgb(40, 120, 205),
@@ -92,6 +95,7 @@ impl Palette {
                 hover: rgb(236, 236, 236),
                 field: rgb(244, 244, 245),
                 danger: rgb(215, 42, 36),
+                changed: rgb(232, 134, 0),
                 ink: Ink {
                     blue: rgb(84, 176, 248),
                     blue_dark: rgb(52, 146, 232),
@@ -150,6 +154,11 @@ pub struct App {
     offsets: HashMap<usize, (f32, f32)>,
     seen_path: Vec<NodeId>,
     focus_search: bool,
+    /// Keep asking the ship whether what is open has changed.
+    live: bool,
+    /// When the check now under way was begun.
+    poll_began: Option<Instant>,
+    poll_due: Instant,
     toast: Option<(String, bool, Instant)>,
     pending_go: Option<Vec<String>>,
     shot: Option<Shot>,
@@ -288,6 +297,9 @@ impl App {
             offsets: HashMap::new(),
             seen_path: Vec::new(),
             focus_search: false,
+            live: false,
+            poll_began: None,
+            poll_due: Instant::now(),
             toast: None,
             pending_go: (!options.select.is_empty()).then(|| options.select.clone()),
             shot: options.screenshot.clone().map(|path| Shot {
@@ -675,6 +687,25 @@ impl App {
     }
 
     // ---- frame -----------------------------------------------------------
+
+    /// While watching, ask the ship again once it has had a rest. The rest is
+    /// a few times as long as the last check took, so a ship that is slow to
+    /// answer is asked less often.
+    fn watch(&mut self, ctx: &egui::Context) {
+        if !self.live || self.model.busy() || self.chat.busy(false) {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(began) = self.poll_began.take() {
+            self.poll_due = now + (4 * (now - began)).max(Duration::from_secs(2));
+        }
+        if now < self.poll_due {
+            ctx.request_repaint_after(self.poll_due - now);
+            return;
+        }
+        self.model.poll();
+        self.poll_began = Some(now);
+    }
 
     fn after_change(&mut self) {
         self.reveal = true;
@@ -1187,7 +1218,26 @@ impl App {
             self.inspector = !self.inspector;
         }
         right -= 32.0;
-        if self.model.loading() {
+        let tip = if self.live {
+            "Stop watching the ship for changes"
+        } else {
+            "Watch the ship for changes"
+        };
+        if self.icon_button(ui, square(right), Glyph::Live, true, tip) {
+            self.live = !self.live;
+            self.poll_due = Instant::now();
+        }
+        if self.live {
+            icons::glyph(
+                ui.painter(),
+                Glyph::Live,
+                square(right).shrink(6.0),
+                pal.accent,
+            );
+        }
+        right -= 32.0;
+        // A check made on its own account comes and goes without a spinner.
+        if self.model.loading() && !self.model.polling() {
             let spinner = Rect::from_center_size(pos2(right, mid), vec2(16.0, 16.0));
             ui.put(spinner, egui::Spinner::new().size(14.0).color(pal.dim));
         } else if self.icon_button(
@@ -1195,7 +1245,7 @@ impl App {
             square(right),
             Glyph::Refresh,
             true,
-            "Reload from the ship",
+            "Refresh from the ship",
         ) {
             let types = ui.input(|i| i.modifiers.shift);
             self.model.refresh(types);
@@ -1435,7 +1485,16 @@ impl App {
             );
             icons::glyph(ui.painter(), Glyph::Chevron, chevron, dim);
         }
-        let width = inner.width() - 28.0 - if opens { 20.0 } else { 6.0 };
+        let mut width = inner.width() - 28.0 - if opens { 20.0 } else { 6.0 };
+        if self.model.changed(id) {
+            width -= 12.0;
+            let dot = pos2(inner.left() + 27.0 + width + 7.0, inner.center().y);
+            let color = match highlight {
+                Highlight::Active => pal.on_accent,
+                _ => pal.changed,
+            };
+            ui.painter().circle_filled(dot, 3.0, color);
+        }
         let detail = if node.detail.is_empty() {
             String::new()
         } else {
@@ -1850,6 +1909,7 @@ impl eframe::App for App {
             }
         }
         self.chat_tick(&ctx);
+        self.watch(&ctx);
         if !self.chat.in_settings() {
             self.keys(&ctx);
         }

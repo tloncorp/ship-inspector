@@ -943,6 +943,11 @@ impl Model {
         self.flying.is_some() || !self.queue.is_empty()
     }
 
+    /// Whether what is in flight is a check nobody asked for by hand.
+    pub fn polling(&self) -> bool {
+        self.sweep.as_ref().is_some_and(|sweep| sweep.quiet)
+    }
+
     /// Apply whatever the worker has finished. Returns whether anything changed.
     pub fn pump(&mut self) -> bool {
         let mut changed = false;
