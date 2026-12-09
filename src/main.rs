@@ -39,8 +39,10 @@ OPTIONS:
                      e.g. 'Apps|groups|State'
     --dump           Print the columns at --select as text and exit; no window
     --query HOON     With --dump: evaluate HOON against the selected app's state
+    --then A|B|C     With --dump: after --query, open these rows of its result
     --more           With --dump: also fetch the next page of the last column
     --act            With --dump: carry out the selected row's action
+    --refresh        With --dump: refresh before printing; rows that changed are marked
                      (Kill Thread, Clear Cache Entry)
     --theme THEME    light or dark (default: follow the system)
     --size WxH       Window size in points (default 1180x700)
@@ -71,8 +73,10 @@ pub struct Options {
     pub select: Vec<String>,
     pub dump: bool,
     pub query: Option<String>,
+    pub then: Vec<String>,
     pub more: bool,
     pub act: bool,
+    pub refresh: usize,
     pub theme: Option<String>,
     pub size: Option<(f32, f32)>,
     pub filter: Option<String>,
@@ -110,8 +114,10 @@ fn options() -> Result<Options, String> {
             }
             "--dump" => options.dump = true,
             "--query" => options.query = Some(value("--query")?),
+            "--then" => options.then = value("--then")?.split('|').map(str::to_string).collect(),
             "--more" => options.more = true,
             "--act" => options.act = true,
+            "--refresh" => options.refresh += 1,
             "--theme" => options.theme = Some(value("--theme")?),
             "--size" => {
                 let size = value("--size")?;
@@ -189,6 +195,10 @@ fn dump(options: &Options) -> Result<(), String> {
         model.run_query(model.selected(), query);
         settle(&mut model)?;
     }
+    if !options.then.is_empty() {
+        model.descend(options.then.clone());
+        settle(&mut model)?;
+    }
     if options.more {
         let parent = model.column_parent(model.columns() - 1);
         model.load_more(parent);
@@ -196,6 +206,10 @@ fn dump(options: &Options) -> Result<(), String> {
     }
     if options.act {
         model.act(model.selected());
+        settle(&mut model)?;
+    }
+    for _ in 0..options.refresh {
+        model.refresh(false);
         settle(&mut model)?;
     }
     print!("{}", model.dump());

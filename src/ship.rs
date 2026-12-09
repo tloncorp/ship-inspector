@@ -106,7 +106,7 @@ impl Ship {
             our: Atom::from_u64(0),
         };
         // Everything else goes through %dbug, so find out now whether it answers.
-        let ask = probe::source("=>  +  our.bowl", &[], &probe::Op::Whole)?;
+        let ask = probe::source("=>  +  our.bowl", &[], &probe::Op::Whole, None)?;
         let (our, _) = ship
             .probe(HOST, &ask)
             .map_err(|err| format!("Logged in, but %dbug did not answer:\n{err}"))?;

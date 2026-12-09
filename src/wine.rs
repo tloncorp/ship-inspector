@@ -13,7 +13,7 @@ use crate::aura;
 use crate::noun::{Atom, Noun};
 
 /// A printable type, mirroring `wine` in `+us` of hoon.hoon.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Wine {
     Noun,
     Path,

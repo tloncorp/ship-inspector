@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value as Json};
 
@@ -27,6 +27,10 @@ pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// Rows fetched per request for lists, maps and sets.
 const PAGE: u32 = 120;
+/// The most rows a refresh fetches again in one request.
+const WIDE: u32 = 1_200;
+/// How long a row stays marked as changed while the ship is being watched.
+const LINGER: Duration = Duration::from_secs(8);
 // Cell budgets for the previews that come back with each row.
 const ROOT_BUDGET: u32 = 64;
 const FIELD_BUDGET: u32 = 24;
@@ -130,6 +134,8 @@ pub struct ValueNode {
     pub linked: Option<Box<ValueNode>>,
     pub action: Option<Action>,
     pub blob: Option<Blob>,
+    /// For a root, the mug its answer came headed by.
+    sum: Option<u64>,
 }
 
 impl ValueNode {
@@ -161,7 +167,21 @@ impl ValueNode {
             linked: None,
             action: None,
             blob: None,
+            sum: None,
         }
+    }
+
+    /// Whether a row for `other` would read as the row for this does.
+    fn shows(&self, other: &ValueNode) -> bool {
+        self.seen.value == other.seen.value && self.count == other.count
+    }
+
+    /// Whether what is open below this would be in its place below `other`.
+    fn fits(&self, other: &ValueNode) -> bool {
+        self.steps == other.steps
+            && self.kind == other.kind
+            && self.seen.axis == other.seen.axis
+            && self.seen.wine == other.seen.wine
     }
 
     /// The value whose contents the next column shows.
@@ -242,6 +262,9 @@ pub enum Kids {
         loading_more: bool,
         /// How many rows at the front were found by key, ahead of the walk.
         strays: usize,
+        /// What each request put here, kept to ask the ship whether it still
+        /// holds. Empty when the rows were read out of a value already in hand.
+        chunks: Vec<Chunk>,
     },
     Failed(String),
 }
@@ -270,6 +293,8 @@ pub enum What {
 pub struct Node {
     pub parent: Option<NodeId>,
     gen: u32,
+    /// The refresh that last found this row new or different.
+    fresh: u32,
     pub name: String,
     pub detail: String,
     pub icon: Icon,
@@ -350,6 +375,7 @@ enum Response {
     HungUp,
 }
 
+#[derive(Clone)]
 enum JobKind {
     Apps,
     Root {
@@ -375,6 +401,11 @@ enum JobKind {
     Poke {
         done: String,
     },
+    /// Ask again for what `inner` loaded, to hear whether it has changed.
+    Check {
+        round: u32,
+        inner: Box<JobKind>,
+    },
 }
 
 struct Job {
@@ -382,7 +413,68 @@ struct Job {
     node: NodeId,
     gen: u32,
     kind: JobKind,
+    /// What was asked, where the answer is worth asking about again.
+    op: Option<Op>,
     send: Wire,
+}
+
+/// Whether an answer of this kind is rows of a list or a tree.
+fn paged(kind: &JobKind) -> bool {
+    matches!(kind, JobKind::List { .. } | JobKind::Tree { .. })
+}
+
+/// Whether an answer of this kind is the whole of a column as it first loads.
+fn first_page(kind: &JobKind) -> bool {
+    matches!(
+        kind,
+        JobKind::Fields { .. } | JobKind::List { offset: 0 } | JobKind::Tree { first: true }
+    )
+}
+
+/// What one request put into a column.
+#[derive(Clone)]
+pub struct Chunk {
+    kind: JobKind,
+    op: Op,
+    /// The mug its answer came headed by.
+    mug: u64,
+    /// The refresh it was loaded in, which has no need to check it.
+    round: u32,
+}
+
+impl std::fmt::Debug for Chunk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Chunk({:#x})", self.mug)
+    }
+}
+
+/// A refresh under way. The open columns are checked one at a time, from the
+/// root down, and only what the ship says has changed is fetched again.
+struct Sweep {
+    /// Where the root is, counting along the place and the path.
+    from: usize,
+    /// Where the check has come to.
+    at: usize,
+    stage: Stage,
+    /// Whether to keep quiet about what was found.
+    quiet: bool,
+}
+
+enum Stage {
+    /// The root's own value has yet to be asked about.
+    Root,
+    /// This column has yet to be asked about.
+    Column,
+    /// Answers are on their way.
+    Asked {
+        left: usize,
+        root: bool,
+        differs: bool,
+        /// The last answer that was not the one held.
+        fresh: Option<(JobKind, Op, u64, Noun)>,
+    },
+    /// This column is current, or will be once what was asked for arrives.
+    Settle,
 }
 
 enum Wire {
@@ -433,6 +525,19 @@ pub struct Model {
     pub jumped: Option<bool>,
     capes: HashMap<(String, String), (u64, Arc<Cape>)>,
     walk: Option<VecDeque<String>>,
+    sweep: Option<Sweep>,
+    /// Counts refreshes, so a row can say which one last changed it.
+    round: u32,
+    /// Rows the refresh under way has found new or different.
+    tally: usize,
+    /// The earliest refresh whose marks still show.
+    floor: u32,
+    /// When each of the latest unasked-for refreshes began.
+    recent: VecDeque<(u32, Instant)>,
+    /// Rows a column held before it was fetched again, by the column's node.
+    /// A row the ship still lists is taken back from here, with what is open
+    /// below it.
+    stale: HashMap<NodeId, Vec<NodeId>>,
     history: Vec<Spot>,
     cursor: usize,
 }
@@ -555,6 +660,12 @@ impl Model {
             jumped: None,
             capes: HashMap::new(),
             walk: None,
+            sweep: None,
+            round: 0,
+            tally: 0,
+            floor: 0,
+            recent: VecDeque::new(),
+            stale: HashMap::new(),
             history: Vec::new(),
             cursor: 0,
         };
@@ -690,6 +801,7 @@ impl Model {
                         self.alloc(Node {
                             parent: None,
                             gen: 0,
+                            fresh: 0,
                             name: name.into(),
                             detail: String::new(),
                             icon,
@@ -823,6 +935,7 @@ impl Model {
         self.flying.is_some()
             || !self.queue.is_empty()
             || self.walk.is_some()
+            || self.sweep.is_some()
             || matches!(self.conn, Conn::Connecting)
     }
 
@@ -888,11 +1001,12 @@ impl Model {
         }
         self.dispatch();
         self.advance_walk();
+        self.advance_sweep();
     }
 
     // ---- queue -----------------------------------------------------------
 
-    fn enqueue(&mut self, node: NodeId, kind: JobKind, send: Result<Wire, String>) {
+    fn enqueue(&mut self, node: NodeId, kind: JobKind, op: Option<Op>, send: Result<Wire, String>) {
         let send = match send {
             Ok(send) => send,
             Err(err) => {
@@ -906,6 +1020,7 @@ impl Model {
             node,
             gen: self.nodes[node].gen,
             kind,
+            op,
             send,
         };
         self.queue.push_back(job);
@@ -913,11 +1028,25 @@ impl Model {
     }
 
     fn probe(&mut self, node: NodeId, kind: JobKind, spec: &RootSpec, steps: &[Step], op: &Op) {
-        let send = probe::source(&spec.expr, steps, op).map(|source| Wire::Probe {
+        self.ask(node, kind, spec, steps, op, None);
+    }
+
+    /// A probe that says what mug the answer had last time, so the ship can
+    /// say it is the same instead of sending it.
+    fn ask(
+        &mut self,
+        node: NodeId,
+        kind: JobKind,
+        spec: &RootSpec,
+        steps: &[Step],
+        op: &Op,
+        known: Option<u64>,
+    ) {
+        let send = probe::source(&spec.expr, steps, op, known).map(|source| Wire::Probe {
             host: spec.host.clone(),
             source,
         });
-        self.enqueue(node, kind, send);
+        self.enqueue(node, kind, Some(op.clone()), send);
     }
 
     fn dispatch(&mut self) {
@@ -976,6 +1105,19 @@ impl Model {
     fn fail(&mut self, node: NodeId, kind: &JobKind, err: String) {
         match kind {
             JobKind::Poke { .. } => self.notice = Some((err, true)),
+            JobKind::Check { round, .. } => {
+                let Some(sweep) = self.sweep.as_ref().filter(|_| *round == self.round) else {
+                    return;
+                };
+                let quiet = sweep.quiet;
+                self.end_sweep(false);
+                if quiet {
+                    self.notice = Some((err, true));
+                } else {
+                    // What was open may not be there to ask about: start over.
+                    self.reload(false);
+                }
+            }
             JobKind::Find { typed, .. } => {
                 // A walk waiting on this key would ask again.
                 self.walk = None;
@@ -1007,6 +1149,10 @@ impl Model {
     fn finish(&mut self, job: Job, result: Result<Noun, String>) {
         let node = job.node;
         if self.nodes[node].gen != job.gen || matches!(self.nodes[node].what, What::Gone) {
+            if matches!(job.kind, JobKind::Check { round, .. } if round == self.round) {
+                // The check cannot go on without this answer.
+                self.end_sweep(false);
+            }
             return;
         }
         let noun = match result {
@@ -1027,24 +1173,155 @@ impl Model {
                 return;
             }
         };
-        let outcome = match job.kind {
-            JobKind::Apps => self.on_apps(node, &noun),
-            JobKind::Root { spec, link, reused } => self.on_root(node, spec, link, reused, &noun),
-            JobKind::Fields { fields } => self.on_fields(node, fields, &noun),
-            JobKind::List { offset } => self.on_list(node, offset, &noun),
-            JobKind::Tree { first } => self.on_tree(node, first, &noun),
-            JobKind::Find { text, typed } => self.on_find(node, &text, typed, &noun),
-            JobKind::Bytes => self.on_bytes(node, &noun),
+        match job.kind {
+            JobKind::Check { round, inner } => self.on_check(node, round, *inner, job.op, &noun),
+            kind @ (JobKind::Apps | JobKind::Bytes | JobKind::Poke { .. }) => {
+                self.deliver(node, kind, None, None, &noun)
+            }
+            // Everything else comes headed by its mug.
+            kind => match noun.pair() {
+                Some((mug, answer)) => self.deliver(node, kind, job.op, mug.as_u64(), answer),
+                None => self.deliver(node, kind, None, None, &noun),
+            },
+        }
+    }
+
+    /// Put an answer into the tree. `sum` is the mug it came headed by.
+    fn deliver(
+        &mut self,
+        node: NodeId,
+        kind: JobKind,
+        op: Option<Op>,
+        sum: Option<u64>,
+        noun: &Noun,
+    ) {
+        let chunk = match (&kind, op, sum) {
+            (
+                JobKind::Fields { .. }
+                | JobKind::List { .. }
+                | JobKind::Tree { .. }
+                | JobKind::Find { .. },
+                Some(op),
+                Some(mug),
+            ) => Some(Chunk {
+                kind: kind.clone(),
+                op,
+                mug,
+                round: self.round,
+            }),
+            _ => None,
+        };
+        // A later page and a row found by key add to what the column holds.
+        let adds = chunk.is_some() && !first_page(&kind);
+        let (mut chunks, strays) = match &mut self.nodes[node].kids {
+            Kids::Loaded { chunks, strays, .. } if adds => (std::mem::take(chunks), *strays),
+            _ => (Vec::new(), 0),
+        };
+        let outcome = match kind {
+            JobKind::Apps => self.on_apps(node, noun),
+            JobKind::Root { spec, link, reused } => {
+                self.on_root(node, spec, link, reused, sum, noun)
+            }
+            JobKind::Fields { fields } => self.on_fields(node, fields, noun),
+            JobKind::List { offset } => self.on_list(node, offset, noun),
+            JobKind::Tree { first } => self.on_tree(node, first, noun),
+            JobKind::Find { text, typed } => self.on_find(node, &text, typed, noun),
+            JobKind::Bytes => self.on_bytes(node, noun),
             JobKind::Poke { done } => {
                 self.notice = Some((done, false));
                 if self.wanted(node) {
-                    self.refresh(false);
+                    self.poll();
                 }
                 Ok(())
             }
+            JobKind::Check { .. } => Err("a check inside a check".into()),
         };
         if let Err(err) = outcome {
             self.nodes[node].kids = Kids::Failed(format!("unexpected answer from the ship: {err}"));
+            return;
+        }
+        let (
+            Some(chunk),
+            Kids::Loaded {
+                chunks: slot,
+                strays: now,
+                ..
+            },
+        ) = (chunk, &mut self.nodes[node].kids)
+        else {
+            return;
+        };
+        // A lookup adds a row only when the key was not already listed.
+        if !matches!(chunk.kind, JobKind::Find { .. }) || *now > strays {
+            chunks.push(chunk);
+        }
+        *slot = chunks;
+    }
+
+    /// The ship's word on something already loaded: 0 if it is as it was, or
+    /// else the mug and the answer as they are now.
+    fn on_check(&mut self, id: NodeId, round: u32, inner: JobKind, op: Option<Op>, noun: &Noun) {
+        if round != self.round {
+            return;
+        }
+        let Some(Sweep {
+            at,
+            stage:
+                Stage::Asked {
+                    left,
+                    root,
+                    differs,
+                    fresh,
+                },
+            ..
+        }) = &mut self.sweep
+        else {
+            return;
+        };
+        *left -= 1;
+        if let Some((mug, answer)) = noun.pair() {
+            *differs = true;
+            *fresh = mug
+                .as_u64()
+                .zip(op)
+                .map(|(mug, op)| (inner, op, mug, answer.clone()));
+        }
+        if *left > 0 {
+            return;
+        }
+        let (at, root, differs, fresh) = (*at, *root, *differs, fresh.take());
+        self.set_stage(if root { Stage::Column } else { Stage::Settle });
+        if !differs {
+            return;
+        }
+        if root {
+            let typed = |kind: &JobKind, answer: &Noun| match kind {
+                JobKind::Root {
+                    reused: Some((held, _)),
+                    ..
+                } => answer.pair().and_then(|(mug, _)| mug.as_u64()) == Some(*held),
+                _ => false,
+            };
+            match fresh {
+                Some((kind, _, mug, answer)) if typed(&kind, &answer) => {
+                    self.deliver(id, kind, None, Some(mug), &answer)
+                }
+                // A new type: nothing that is open can be trusted to fit it.
+                _ => {
+                    self.end_sweep(false);
+                    self.reload(false);
+                }
+            }
+            return;
+        }
+        let lone = matches!(&self.nodes[id].kids, Kids::Loaded { chunks, .. } if chunks.len() == 1);
+        match fresh {
+            Some((kind, op, mug, answer)) if lone && first_page(&kind) => {
+                self.shelve(id);
+                self.deliver(id, kind, Some(op), Some(mug), &answer);
+            }
+            // Pages past the first hang off rows that may have moved.
+            _ => self.reload_column(id, at),
         }
     }
 
@@ -1120,6 +1397,7 @@ impl Model {
         spec: Arc<RootSpec>,
         link: bool,
         reused: Option<(u64, Arc<Cape>)>,
+        sum: Option<u64>,
         noun: &Noun,
     ) -> Result<(), String> {
         let (mug, rest) = noun.pair().ok_or("root: not a cell")?;
@@ -1142,7 +1420,26 @@ impl Model {
         self.capes.insert(key, (mug, cape.clone()));
         let top = cape.top.clone();
         let info = Arc::new(RootInfo { spec, cape });
-        let value = ValueNode::new(info, Vec::new(), top, P::from_noun(value), None);
+        let mut value = ValueNode::new(info, Vec::new(), top, P::from_noun(value), None);
+        value.sum = sum;
+        // What was here, when this is another look at a root already open.
+        let before = match &self.nodes[id].what {
+            What::Value(outer) if link => outer.linked.as_deref(),
+            What::Value(old) if old.depth == 0 => Some(&**old),
+            _ => None,
+        };
+        let differs = before.is_some_and(|old| !old.shows(&value));
+        let keep = before.is_some_and(|old| old.fits(&value))
+            && matches!(self.nodes[id].kids, Kids::Loaded { .. });
+        if differs {
+            self.mark(id);
+        }
+        if !keep {
+            if let Some(at) = self.chain().iter().position(|&on| on == id) {
+                self.rewalk_below(at);
+            }
+            self.prune(id);
+        }
         let node = &mut self.nodes[id];
         if link {
             let What::Value(outer) = &mut node.what else {
@@ -1150,14 +1447,18 @@ impl Model {
             };
             let contents = value.has_contents();
             outer.linked = Some(Box::new(value));
-            node.kids = if contents { Kids::Unloaded } else { Kids::Leaf };
+            if !keep {
+                node.kids = if contents { Kids::Unloaded } else { Kids::Leaf };
+            }
         } else {
             node.detail = value.summary();
-            node.kids = if value.expandable() {
-                Kids::Unloaded
-            } else {
-                Kids::Leaf
-            };
+            if !keep {
+                node.kids = if value.expandable() {
+                    Kids::Unloaded
+                } else {
+                    Kids::Leaf
+                };
+            }
             node.what = What::Value(Box::new(value));
         }
         if self.wanted(id) {
@@ -1183,6 +1484,7 @@ impl Model {
             let app = self.alloc(Node {
                 parent: Some(id),
                 gen: 0,
+                fresh: 0,
                 name: name.clone(),
                 detail: if running {
                     format!("%{desk}")
@@ -1227,6 +1529,7 @@ impl Model {
                         self.alloc(Node {
                             parent: Some(app),
                             gen: 0,
+                            fresh: 0,
                             name: part.into(),
                             detail: String::new(),
                             icon,
@@ -1241,6 +1544,7 @@ impl Model {
                     more: None,
                     loading_more: false,
                     strays: 0,
+                    chunks: Vec::new(),
                 };
             }
             ids.push(app);
@@ -1252,11 +1556,17 @@ impl Model {
             more: None,
             loading_more: false,
             strays: 0,
+            chunks: Vec::new(),
         };
         Ok(())
     }
 
     fn expand_value(&mut self, id: NodeId) {
+        self.open(id, PAGE);
+    }
+
+    /// Load a value's column, with up to `limit` rows of a list or a tree.
+    fn open(&mut self, id: NodeId, limit: u32) {
         let Some(outer) = self.value(id) else { return };
         let body = outer.body();
         let cape = body.root.cape.clone();
@@ -1326,7 +1636,7 @@ impl Model {
                     self.nodes[id].kids = Kids::Loading;
                     let op = Op::List {
                         offset: 0,
-                        limit: PAGE,
+                        limit,
                         budget: ITEM_BUDGET,
                     };
                     self.probe(id, JobKind::List { offset: 0 }, &spec, &base, &op);
@@ -1351,7 +1661,7 @@ impl Model {
                     self.nodes[id].kids = Kids::Loading;
                     let op = Op::Tree {
                         cursor: None,
-                        limit: PAGE,
+                        limit,
                         descending: false,
                         pair: entry.is_some().then_some((KEY_BUDGET, VALUE_BUDGET)),
                         budget: ITEM_BUDGET,
@@ -1371,6 +1681,7 @@ impl Model {
             more,
             loading_more: false,
             strays: 0,
+            chunks: Vec::new(),
         };
     }
 
@@ -1395,6 +1706,8 @@ impl Model {
         let tag = body.tag.clone();
         let parent_face = body.face.clone();
         let depth = body.depth;
+        // The rows this column held before it was fetched again.
+        let mut shelf = self.stale.remove(&parent);
         let mut ids = Vec::with_capacity(seeds.len());
         for seed in seeds {
             let mut steps = base.clone();
@@ -1412,17 +1725,93 @@ impl Model {
             } else {
                 Kids::Leaf
             };
-            ids.push(self.alloc(Node {
-                parent: Some(parent),
-                gen: 0,
-                name,
-                detail,
-                icon,
-                what: What::Value(Box::new(value)),
-                kids,
-            }));
+            let held = shelf.as_mut().and_then(|rows| {
+                let at = rows.iter().position(|&row| self.nodes[row].name == name)?;
+                Some(rows.swap_remove(at))
+            });
+            let id = match held {
+                Some(id) => {
+                    self.renew(id, value, name, detail, icon, kids);
+                    id
+                }
+                None => {
+                    let id = self.alloc(Node {
+                        parent: Some(parent),
+                        gen: 0,
+                        fresh: 0,
+                        name,
+                        detail,
+                        icon,
+                        what: What::Value(Box::new(value)),
+                        kids,
+                    });
+                    if shelf.is_some() {
+                        self.mark(id);
+                    }
+                    id
+                }
+            };
+            ids.push(id);
+        }
+        if let Some(shelf) = shelf {
+            self.stale.insert(parent, shelf);
         }
         ids
+    }
+
+    /// Put what the ship now says into a row that was already listed, keeping
+    /// what is open below it where that still fits.
+    fn renew(
+        &mut self,
+        id: NodeId,
+        value: ValueNode,
+        name: String,
+        detail: String,
+        icon: Icon,
+        kids: Kids,
+    ) {
+        let node = &self.nodes[id];
+        let (same, fits) = match &node.what {
+            What::Value(old) => (
+                old.shows(&value) && node.detail == detail,
+                old.linked.is_none() && old.fits(&value),
+            ),
+            _ => (false, false),
+        };
+        let keep = fits && matches!(node.kids, Kids::Loaded { .. } | Kids::Loading);
+        if !keep {
+            if let Some(at) = self.chain().iter().position(|&on| on == id) {
+                self.rewalk_below(at);
+            }
+            self.prune(id);
+        }
+        if !same {
+            self.mark(id);
+        }
+        let node = &mut self.nodes[id];
+        if !keep {
+            // Answers on their way were for the value that was here.
+            node.gen += 1;
+            node.kids = kids;
+        }
+        node.name = name;
+        node.detail = detail;
+        node.icon = icon;
+        node.what = What::Value(Box::new(value));
+    }
+
+    fn mark(&mut self, id: NodeId) {
+        if self.sweep.is_some() {
+            self.nodes[id].fresh = self.round;
+            self.tally += 1;
+        }
+    }
+
+    /// Whether a refresh found this row new or different: the last one, or
+    /// while watching, any of the last few seconds.
+    pub fn changed(&self, id: NodeId) -> bool {
+        let fresh = self.nodes[id].fresh;
+        fresh != 0 && fresh >= self.floor
     }
 
     fn on_fields(&mut self, id: NodeId, fields: Vec<Field>, noun: &Noun) -> Result<(), String> {
@@ -1856,6 +2245,7 @@ impl Model {
             more: None,
             loading_more: false,
             strays: 0,
+            chunks: Vec::new(),
         };
         let _ = self.tx.send(Request::Follow {
             node: id,
@@ -1931,6 +2321,7 @@ impl Model {
         let row = self.alloc(Node {
             parent: Some(id),
             gen: 0,
+            fresh: 0,
             name: format!("{number:>4}  {name}"),
             detail,
             icon: Icon::Event,
@@ -1981,6 +2372,7 @@ impl Model {
     }
 
     pub fn select_place(&mut self, id: NodeId) {
+        self.end_sweep(false);
         self.place = id;
         self.path.clear();
         self.walk = None;
@@ -1989,8 +2381,16 @@ impl Model {
         self.record();
     }
 
+    /// Go on down from the selection, through the rows with these names.
+    pub fn descend(&mut self, names: Vec<String>) {
+        self.end_sweep(false);
+        self.walk = Some(names.into());
+        self.advance_walk();
+    }
+
     /// Select a row in column `col`.
     pub fn select(&mut self, col: usize, id: NodeId) {
+        self.end_sweep(false);
         self.path.truncate(col);
         self.path.push(id);
         self.walk = None;
@@ -2005,6 +2405,7 @@ impl Model {
     /// Deselect everything from column `col` on.
     pub fn truncate(&mut self, col: usize) {
         if self.path.len() > col {
+            self.end_sweep(false);
             self.path.truncate(col);
             self.drop_unwanted();
             self.record();
@@ -2060,6 +2461,7 @@ impl Model {
 
     /// Walk to a place and then down through rows by name, loading as needed.
     pub fn go(&mut self, place: NodeId, names: Vec<String>) {
+        self.end_sweep(false);
         self.place = place;
         self.path.clear();
         self.walk = Some(names.into());
@@ -2149,13 +2551,352 @@ impl Model {
 
     /// Reload the nearest thing above the selection that came from its own
     /// scry, and walk back to where we were. `types` also refetches the type.
+    fn chain(&self) -> Vec<NodeId> {
+        std::iter::once(self.place)
+            .chain(self.path.iter().copied())
+            .collect()
+    }
+
+    /// Bring what is on screen up to date. The ship is asked about each open
+    /// column in turn, from the nearest root down, with the mug of what the
+    /// column holds, and sends rows only where they are no longer the same.
+    /// With `types`, everything is let go and fetched again instead.
     pub fn refresh(&mut self, types: bool) {
+        self.begin(types, false);
+    }
+
+    /// The same, for a refresh nobody asked for by hand: it ends in silence.
+    pub fn poll(&mut self) {
+        self.begin(false, true);
+    }
+
+    fn begin(&mut self, types: bool, quiet: bool) {
         if !self.online() {
             return;
         }
-        let chain: Vec<NodeId> = std::iter::once(self.place)
-            .chain(self.path.iter().copied())
-            .collect();
+        self.end_sweep(false);
+        self.round += 1;
+        self.tally = 0;
+        // Marks made by hand last until the next refresh. Those of a watch
+        // would be gone before they were seen, so they stay a while.
+        if quiet {
+            let now = Instant::now();
+            self.recent.push_back((self.round, now));
+            while self
+                .recent
+                .front()
+                .is_some_and(|(_, began)| now.duration_since(*began) > LINGER)
+            {
+                self.recent.pop_front();
+            }
+        } else {
+            self.recent.clear();
+        }
+        self.floor = self.recent.front().map_or(self.round, |(round, _)| *round);
+        let chain = self.chain();
+        let from = chain
+            .iter()
+            .rposition(|&id| self.is_source(id))
+            .unwrap_or(0);
+        let held = self
+            .value(chain[from])
+            .is_some_and(|v| v.body().sum.is_some());
+        if types || !held {
+            // Only a root that is open can be checked without disturbing it.
+            if !quiet {
+                self.reload(types);
+            }
+            return;
+        }
+        self.sweep = Some(Sweep {
+            from,
+            at: from,
+            stage: Stage::Root,
+            quiet,
+        });
+        self.advance_sweep();
+    }
+
+    fn set_stage(&mut self, stage: Stage) {
+        if let Some(sweep) = &mut self.sweep {
+            sweep.stage = stage;
+        }
+    }
+
+    fn advance_sweep(&mut self) {
+        loop {
+            if self.sweep.is_none() {
+                return;
+            }
+            if self.walk.is_some() {
+                // Something had to be fetched again; come back to the
+                // selection by name before going further down.
+                self.advance_walk();
+                if self.walk.is_some() {
+                    return;
+                }
+            }
+            let Some(sweep) = &self.sweep else { return };
+            let (at, round) = (sweep.at, self.round);
+            if matches!(sweep.stage, Stage::Asked { .. }) {
+                return;
+            }
+            let (root, settled) = (
+                matches!(sweep.stage, Stage::Root),
+                matches!(sweep.stage, Stage::Settle),
+            );
+            let chain = self.chain();
+            let Some(&id) = chain.get(at) else {
+                self.end_sweep(true);
+                return;
+            };
+            if root {
+                let ask = self.value(id).and_then(|outer| {
+                    let body = outer.body();
+                    let spec = body.root.spec.clone();
+                    let held = self
+                        .capes
+                        .get(&(spec.host.clone(), spec.expr.clone()))
+                        .cloned()?;
+                    Some((body.sum?, spec, outer.link.is_some(), held))
+                });
+                let Some((sum, spec, link, held)) = ask else {
+                    self.end_sweep(false);
+                    self.reload(false);
+                    return;
+                };
+                self.set_stage(Stage::Asked {
+                    left: 1,
+                    root: true,
+                    differs: false,
+                    fresh: None,
+                });
+                let inner = JobKind::Root {
+                    spec: spec.clone(),
+                    link,
+                    reused: Some(held),
+                };
+                let kind = JobKind::Check {
+                    round,
+                    inner: Box::new(inner),
+                };
+                let op = Op::Reroot {
+                    budget: ROOT_BUDGET,
+                };
+                self.ask(id, kind, &spec, &[], &op, Some(sum));
+                return;
+            }
+            if settled {
+                match &self.nodes[id].kids {
+                    Kids::Loading => return,
+                    Kids::Loaded { ids, .. } => {
+                        let Some(next) = chain.get(at + 1) else {
+                            self.end_sweep(true);
+                            return;
+                        };
+                        if !ids.contains(next) {
+                            // The row we were in is not listed now.
+                            self.rewalk_below(at);
+                        }
+                        if let Some(sweep) = &mut self.sweep {
+                            sweep.at += 1;
+                            sweep.stage = Stage::Column;
+                        }
+                    }
+                    _ => {
+                        self.end_sweep(true);
+                        return;
+                    }
+                }
+                continue;
+            }
+            match &self.nodes[id].kids {
+                Kids::Loading => return,
+                Kids::Leaf => {
+                    self.end_sweep(true);
+                    return;
+                }
+                Kids::Unloaded | Kids::Failed(_) => {
+                    self.nodes[id].kids = Kids::Unloaded;
+                    self.expand(id);
+                    if matches!(self.nodes[id].kids, Kids::Unloaded) {
+                        self.end_sweep(true);
+                        return;
+                    }
+                    self.set_stage(Stage::Settle);
+                }
+                Kids::Loaded { chunks, .. } => {
+                    let Some(body) = self.value(id).map(ValueNode::body) else {
+                        self.end_sweep(true);
+                        return;
+                    };
+                    if chunks.is_empty() {
+                        // Read out of the value in hand, which may be
+                        // another one now: read them out again.
+                        self.shelve(id);
+                        self.expand(id);
+                        if !matches!(self.nodes[id].kids, Kids::Loaded { .. }) {
+                            self.rewalk_below(at);
+                        }
+                        self.set_stage(Stage::Settle);
+                    } else if chunks.iter().all(|chunk| chunk.round == round) {
+                        self.set_stage(Stage::Settle);
+                    } else if chunks.iter().filter(|chunk| paged(&chunk.kind)).count() > 1 {
+                        // Asking about each page takes a request apiece.
+                        // Fetched as one they are one to ask about, from
+                        // here on.
+                        self.reload_column(id, at);
+                        self.set_stage(Stage::Settle);
+                    } else {
+                        let (spec, base) = (body.root.spec.clone(), body.base());
+                        let asks: Vec<_> = chunks
+                            .iter()
+                            .map(|chunk| (chunk.kind.clone(), chunk.op.clone(), chunk.mug))
+                            .collect();
+                        self.set_stage(Stage::Asked {
+                            left: asks.len(),
+                            root: false,
+                            differs: false,
+                            fresh: None,
+                        });
+                        for (inner, op, mug) in asks {
+                            if self.sweep.is_none() {
+                                return;
+                            }
+                            let kind = JobKind::Check {
+                                round,
+                                inner: Box::new(inner),
+                            };
+                            self.ask(id, kind, &spec, &base, &op, Some(mug));
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Set a column's rows aside, to be matched by name against what the ship
+    /// sends next.
+    fn shelve(&mut self, id: NodeId) {
+        if let Kids::Loaded { ids, .. } =
+            std::mem::replace(&mut self.nodes[id].kids, Kids::Unloaded)
+        {
+            self.stale.entry(id).or_default().extend(ids);
+        }
+    }
+
+    /// Fetch a column again, as many rows as it holds in one request, and come
+    /// back by name to the row that was selected in it.
+    fn reload_column(&mut self, id: NodeId, at: usize) {
+        let rows = match &self.nodes[id].kids {
+            Kids::Loaded { ids, strays, .. } => ids.len() - strays,
+            _ => 0,
+        };
+        self.rewalk_below(at);
+        self.shelve(id);
+        // A page on its way would land among rows it does not follow.
+        self.nodes[id].gen += 1;
+        self.queue
+            .retain(|job| job.node != id || matches!(job.kind, JobKind::Poke { .. }));
+        self.open(id, (rows as u32).clamp(PAGE, WIDE));
+    }
+
+    /// Deselect what is below column `at`, to be found again by name.
+    fn rewalk_below(&mut self, at: usize) {
+        if self.path.len() <= at {
+            return;
+        }
+        let walk = self.walk.get_or_insert_with(VecDeque::new);
+        for &id in self.path[at..].iter().rev() {
+            walk.push_front(self.nodes[id].name.clone());
+        }
+        self.path.truncate(at);
+    }
+
+    /// Stop checking. Rows set aside and not listed again are let go, and so
+    /// is whatever was open off the path, which the ship was not asked about.
+    fn end_sweep(&mut self, finished: bool) {
+        let Some(sweep) = self.sweep.take() else {
+            return;
+        };
+        self.queue
+            .retain(|job| !matches!(job.kind, JobKind::Check { .. }));
+        let mut chain = self.chain();
+        // Nothing below a row that is no longer listed can stay selected.
+        for at in sweep.from..chain.len().saturating_sub(1) {
+            if !self.children(chain[at]).contains(&chain[at + 1]) {
+                self.path.truncate(at);
+                chain.truncate(at + 1);
+                break;
+            }
+        }
+        let mut gone = 0;
+        for (parent, rows) in std::mem::take(&mut self.stale) {
+            if matches!(self.nodes[parent].kids, Kids::Loaded { more: None, .. }) {
+                gone += rows.len();
+            }
+            for row in rows {
+                self.discard(row);
+            }
+        }
+        for &id in chain.iter().skip(sweep.from) {
+            for child in self.children(id).to_vec() {
+                if !chain.contains(&child) {
+                    self.forget_below(child);
+                }
+            }
+        }
+        if let Some(&last) = self.path.last() {
+            let unread = self
+                .value(last)
+                .is_some_and(|v| matches!(v.seen.value, P::Big { .. }) && v.blob.is_none());
+            if unread {
+                self.load_bytes(last);
+            }
+        }
+        if finished && !sweep.quiet {
+            let changed = plural(self.tally as u64, "row");
+            let text = match (self.tally, gone) {
+                (0, 0) => "Nothing changed".to_string(),
+                (_, 0) => format!("{changed} changed"),
+                (0, _) => format!("{} gone", plural(gone as u64, "row")),
+                _ => format!("{changed} changed, {gone} gone"),
+            };
+            self.notice = Some((text, false));
+        }
+    }
+
+    /// Let a row go, with everything below it.
+    fn discard(&mut self, id: NodeId) {
+        if matches!(self.nodes[id].what, What::Gone) {
+            return;
+        }
+        self.prune(id);
+        let node = &mut self.nodes[id];
+        node.kids = Kids::Leaf;
+        node.what = What::Gone;
+        node.gen += 1;
+        self.free.push(id);
+    }
+
+    /// Let go of what is open below a row, to be fetched when it is opened.
+    fn forget_below(&mut self, id: NodeId) {
+        if !matches!(self.nodes[id].kids, Kids::Loaded { .. } | Kids::Failed(_)) {
+            return;
+        }
+        self.prune(id);
+        let node = &mut self.nodes[id];
+        node.gen += 1;
+        if let What::Value(v) = &mut node.what {
+            v.linked = None;
+        }
+    }
+
+    /// Let go of everything below the nearest root and fetch it again.
+    fn reload(&mut self, types: bool) {
+        self.end_sweep(false);
+        let chain = self.chain();
         let at = chain
             .iter()
             .rposition(|&id| self.is_source(id))
@@ -2180,6 +2921,7 @@ impl Model {
     }
 
     fn reset(&mut self, id: NodeId, types: bool) {
+        self.end_sweep(false);
         self.prune(id);
         let node = &mut self.nodes[id];
         // Answers already on their way for this node are now stale.
@@ -2241,6 +2983,7 @@ impl Model {
                 let node = self.alloc(Node {
                     parent: Some(app),
                     gen: 0,
+                    fresh: 0,
                     name,
                     detail: "query".into(),
                     icon: Icon::Query,
@@ -2280,6 +3023,7 @@ impl Model {
         self.enqueue(
             id,
             JobKind::Poke { done },
+            None,
             Ok(Wire::Poke {
                 app: app.into(),
                 mark: mark.into(),
@@ -2675,8 +3419,13 @@ impl Model {
                         } else {
                             '›'
                         };
+                        let changed = if self.changed(id) {
+                            "  ● changed"
+                        } else {
+                            ""
+                        };
                         out.push_str(&format!(
-                            " {mark} {:<28} {} {arrow}\n",
+                            " {mark} {:<28} {} {arrow}{changed}\n",
                             node.name, node.detail
                         ));
                     }

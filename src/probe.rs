@@ -44,7 +44,7 @@ pub struct FieldAsk {
 
 #[derive(Clone, Debug)]
 pub enum Op {
-    /// The type's cape (with a mug to notice when it changes) and a pruned value.
+    /// The type's mug, its cape and a pruned value.
     Root { budget: u32 },
     /// Just the type's mug and a pruned value, for a root whose cape we hold.
     Reroot { budget: u32 },
@@ -154,20 +154,29 @@ fn row(pair: &Option<(u32, u32)>, budget: u32) -> String {
 /// The Hoon for `op` applied at `steps` inside the value of `expr`.
 ///
 /// `expr` is evaluated in dbug's own subject, where `-` is the app's state.
-pub fn source(expr: &str, steps: &[Step], op: &Op) -> Result<String, String> {
+///
+/// Every answer but a whole value or a run of bytes comes back headed by its
+/// mug. Given as `known` the next time, the ship works the same answer out
+/// again and sends 0 in its place if the mug has not changed.
+pub fn source(expr: &str, steps: &[Step], op: &Op, known: Option<u64>) -> Result<String, String> {
     let mut arms = Arms::default();
     let at = locate(steps, &mut arms);
+    let tagged = |answer: String| match known {
+        Some(mug) => format!("=+(v={answer} =+(m=(mug v) ?:(=(m {}) 0 [m v])))", ud(mug)),
+        None => format!("=+(v={answer} [(mug v) v])"),
+    };
     let body = match op {
         Op::Root { budget } => {
             arms.pr = true;
+            // The mug leaves the cape out, so it is the one `Reroot` gives.
             format!(
-                "[(mug p.zv) ~(dole us p.zv) p:(pr {at} {})]",
+                "=+(v=[(mug p.zv) p:(pr {at} {})] [(mug v) -.v ~(dole us p.zv) +.v])",
                 ud(*budget as u64)
             )
         }
         Op::Reroot { budget } => {
             arms.pr = true;
-            format!("[(mug p.zv) p:(pr {at} {})]", ud(*budget as u64))
+            tagged(format!("[(mug p.zv) p:(pr {at} {})]", ud(*budget as u64)))
         }
         Op::Fields(asks) => {
             arms.pr = true;
@@ -196,10 +205,10 @@ pub fn source(expr: &str, steps: &[Step], op: &Op) -> Result<String, String> {
             // Arms that no field asks for must not be named: they are not in the core.
             let lent = if arms.li { "(lent (li m))" } else { "0" };
             let wyt = if arms.se { "~(wyt in (se m))" } else { "0" };
-            format!(
+            tagged(format!(
                 "=+(n={at} (turn `(list [@ @ @])`~[{list}] |=([o=@ a=@ b=@] \
                  =+(m=.*(n [0 a]) [p:(pr m b) ?:(=(0 o) 0 ?:(=(1 o) {lent} {wyt}))]))))"
-            )
+            ))
         }
         Op::List {
             offset,
@@ -208,12 +217,12 @@ pub fn source(expr: &str, steps: &[Step], op: &Op) -> Result<String, String> {
         } => {
             arms.pr = true;
             arms.li = true;
-            format!(
+            tagged(format!(
                 "=+(l=(li {at}) [(lent l) (turn (scag {} (slag {} l)) |=(i=* p:(pr i {})))])",
                 ud(*limit as u64),
                 ud(*offset),
                 ud(*budget as u64)
-            )
+            ))
         }
         Op::Tree {
             cursor,
@@ -236,11 +245,11 @@ pub fn source(expr: &str, steps: &[Step], op: &Op) -> Result<String, String> {
             } else {
                 "0"
             };
-            format!(
+            tagged(format!(
                 "=+(n={at} [{size} (turn o:(wk n {cursor} {} {}) |=([a=@ i=*] {row}))])",
                 ud(*limit as u64),
                 if *descending { "&" } else { "|" }
-            )
+            ))
         }
         Op::Find { key, pair, budget } => {
             arms.pr = true;
@@ -248,13 +257,13 @@ pub fn source(expr: &str, steps: &[Step], op: &Op) -> Result<String, String> {
             arms.rd = key.has_literals();
             let paired = if pair.is_some() { "&" } else { "|" };
             // A literal the ship cannot read crashes `rd`, and `mule` catches it.
-            format!(
+            tagged(format!(
                 "=+(n={at} =+(k=(mule |.({})) ?:(?=(%| -.k) 1 \
                  =+(a=(fd n p.k {paired}) =+(a=?:(=(0 a) (sc n p.k {paired} 1) a) \
                  ?:(=(0 a) 0 =+(i=.*(n [0 (peg a 2)]) {})))))))",
                 key.hoon("rd"),
                 row(pair, *budget)
-            )
+            ))
         }
         Op::Bytes { offset, len } => {
             format!("(cut 3 [{} {}] ;;(@ {at}))", ud(*offset), ud(*len as u64))
@@ -371,7 +380,7 @@ mod tests {
             Step::Item(1_000),
             Step::Ax(Axis::default().tail()),
         ];
-        let src = source("-", &steps, &Op::Reroot { budget: 8 }).unwrap();
+        let src = source("-", &steps, &Op::Reroot { budget: 8 }, None).unwrap();
         assert!(
             src.contains("p:(pr .*((snag 1.000 (li .*(q.zv [0 6]))) [0 3]) 8)"),
             "{src}"
@@ -389,7 +398,7 @@ mod tests {
                 pair: Some((8, 8)),
                 budget: 8,
             };
-            source("-", &[], &op).unwrap()
+            source("-", &[], &op, None).unwrap()
         };
         let src = find("[~zod %chat]");
         assert!(
@@ -402,8 +411,24 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_is_headed_by_its_mug() {
+        let op = Op::Reroot { budget: 8 };
+        let first = source("-", &[], &op, None).unwrap();
+        assert!(
+            first.contains("=+(v=[(mug p.zv) p:(pr q.zv 8)] [(mug v) v])"),
+            "{first}"
+        );
+        let again = source("-", &[], &op, Some(1_234_567)).unwrap();
+        assert!(again.contains("?:(=(m 1.234.567) 0 [m v])"), "{again}");
+        // A value read out whole is asked for once, with nothing to compare.
+        assert!(!source("-", &[], &Op::Whole, Some(7))
+            .unwrap()
+            .contains("(mug v)"));
+    }
+
+    #[test]
     fn oversized_probes_are_refused() {
         let expr = "a".repeat(MAX_SOURCE);
-        assert!(source(&expr, &[], &Op::Reroot { budget: 8 }).is_err());
+        assert!(source(&expr, &[], &Op::Reroot { budget: 8 }, None).is_err());
     }
 }
