@@ -287,4 +287,5 @@ order. A picture waits for the answer unless `--impatient` is given.
 | `docs.rs` | Fetching and reading pages of docs.urbit.org |
 | `chat.rs` | The assistant: the conversation, the OpenRouter client, the `look` tool, what is withheld |
 | `settings.rs` | The settings file |
+| `fonts.rs` | Finding the system's interface and monospace fonts |
 | `ui.rs`, `ui/assist.rs`, `icons.rs` | The window; the assistant's panel and settings |
