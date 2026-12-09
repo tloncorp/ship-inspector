@@ -810,7 +810,7 @@ fn answer_claude(
         Some(folder) => {
             if !folder.is_dir() {
                 return Err(format!(
-                    "The folder to run Claude Code in, {}, is not there. Choose another in the settings.",
+                    "The project folder {} doesn't exist. Choose another one in the assistant's settings.",
                     folder.display()
                 ));
             }

@@ -11,14 +11,15 @@ use crate::settings::{key_in, Provider, Settings, DEFAULT_MODEL};
 /// How much of the documentation for the selection goes with a question, in
 /// characters.
 const DOCS_EXCERPT: usize = 2_500;
-const INTRO: &str = "A model you choose answers. It is sent what you have selected and can read \
-    more of the ship. It cannot change anything.";
+const INTRO: &str = "Ask about what you have selected. The assistant can look up more on your \
+    ship to answer, but it can't change anything.";
 const SUGGESTIONS: [&str; 3] = [
     "What am I looking at?",
     "Is anything here out of the ordinary?",
     "How does this relate to the rest of the ship?",
 ];
-const BLIND: &str = "This model cannot read the ship. It answers from the selection alone.";
+const BLIND: &str =
+    "This model can't look things up on your ship. It only sees what you have selected.";
 const KEYS_PAGE: &str = "https://openrouter.ai/keys";
 
 enum Part {
@@ -526,7 +527,7 @@ impl App {
                     note(ui, INTRO);
                     ui.add_space(10.0);
                     if !ready {
-                        note(ui, "Choose an assistant provider in settings.");
+                        note(ui, "To get started, choose a provider for the assistant.");
                         ui.add_space(2.0);
                         let button =
                             egui::Button::new(RichText::new("Set Up…").color(pal.on_accent))
@@ -819,11 +820,20 @@ impl App {
                             ui.selectable_value(&mut dialog.provider, provider, provider.name());
                         }
                     });
-                note(ui, "Subscription options use a signed in local CLI.", pal.dim);
+                note(
+                    ui,
+                    match dialog.provider {
+                        Provider::OpenRouter => "Pay per question with an OpenRouter API key, using any model you choose.",
+                        Provider::Claude => "Uses Claude Code on this computer with your Claude account. Sign in first by running claude in a terminal.",
+                        Provider::Codex => "Uses the Codex CLI on this computer with your OpenAI account. Sign in first by running codex in a terminal.",
+                        Provider::Antigravity => "Uses the Antigravity CLI on this computer. Sign in first by running agy in a terminal.",
+                    },
+                    pal.dim,
+                );
                 ui.add_space(8.0);
 
                 if dialog.provider == Provider::OpenRouter {
-                caption(ui, "OpenRouter key");
+                caption(ui, "API key");
                 ui.add(
                     egui::TextEdit::singleline(&mut dialog.key)
                         .password(true)
@@ -835,13 +845,13 @@ impl App {
                 if settings.misshapen(&key) {
                     note(
                         ui,
-                        "This is not an OpenRouter key. They begin with sk-or-.",
+                        "That doesn't look like an OpenRouter key. They start with sk-or-.",
                         pal.danger,
                     );
                 } else if key.is_empty() && Settings::environment_key().is_some() {
                     note(
                         ui,
-                        "None is saved, so the key in $OPENROUTER_API_KEY is used.",
+                        "No key saved here. Using the one in $OPENROUTER_API_KEY.",
                         pal.dim,
                     );
                 } else {
@@ -868,30 +878,30 @@ impl App {
                     .show(ui, |ui| Self::model_list(ui, dialog, offers, pal));
                 note(
                     ui,
-                    "Prices are dollars for a million tokens, in / out.",
+                    "Prices are US dollars per million tokens, input / output.",
                     pal.faint,
                 );
                 } else if dialog.provider.has_setup() {
                     note(
                         ui,
-                        "Claude Code reads the ship with the inspector's tools, as a hosted model does. Sign in to it first.",
+                        "It can look things up on your ship to answer, but it can't change anything there.",
                         pal.dim,
                     );
                     ui.add_space(4.0);
                     ui.checkbox(
                         &mut dialog.own_setup,
-                        RichText::new("Run it as my own Claude Code").color(pal.text),
+                        RichText::new("Use my Claude Code setup").color(pal.text),
                     );
                     if dialog.own_setup {
                         note(
                             ui,
-                            "It runs in the folder below with that project's instructions, your memory, skills, connectors and tools, under the permissions your settings give it. Nothing more is allowed, and what would ask you is refused.",
+                            "Runs Claude Code in the folder below, like starting it there in a terminal. It gets that project's CLAUDE.md and your memory, skills, MCP servers and tools.",
                             pal.dim,
                         );
-                        caption(ui, "Folder");
+                        caption(ui, "Project folder");
                         ui.add(
                             egui::TextEdit::singleline(&mut dialog.folder)
-                                .hint_text("~ (your home folder)")
+                                .hint_text("Home folder")
                                 .desired_width(f32::INFINITY)
                                 .margin(Margin::symmetric(8, 6)),
                         );
@@ -902,27 +912,40 @@ impl App {
                             ..Settings::default()
                         };
                         if !chosen.own_folder().is_some_and(|folder| folder.is_dir()) {
-                            note(ui, "There is no such folder.", pal.danger);
+                            note(ui, "This folder doesn't exist.", pal.danger);
                         }
                         note(
                             ui,
-                            "A ship holds text that other ships wrote. With this on, that text reaches an assistant that can do, without asking, whatever your Claude Code settings allow.",
+                            "Your Claude Code permissions still apply. Anything that needs your approval is skipped, because it can't ask you from here.",
+                            pal.dim,
+                        );
+                        note(
+                            ui,
+                            "Warning: your ship contains text written by other people, such as messages and group names. A message could be written to trick Claude Code into misusing your files or tools. Turn this on only if Claude Code needs your approval to run commands or use the network.",
                             pal.text,
                         );
                     } else {
-                        note(ui, "Otherwise it has those tools and no others.", pal.dim);
+                        note(
+                            ui,
+                            "When this is off, Claude Code can read your ship but can't use your files, skills or other tools.",
+                            pal.dim,
+                        );
                     }
                 } else {
-                    note(ui, "The CLI can answer from the selected ship data, but cannot look up other parts of the ship. Sign in to the chosen CLI first.", pal.dim);
+                    note(
+                        ui,
+                        "It only sees what you have selected in the inspector. It can't look up anything else on your ship.",
+                        pal.dim,
+                    );
                 }
                 ui.add_space(6.0);
 
                 note(
                     ui,
                     match dialog.provider {
-                        Provider::OpenRouter => "Your questions and selected ship data go to OpenRouter and its model provider. Known keys and login sessions are withheld; other selected data is sent.",
-                        Provider::Claude => "Your questions, and what the assistant reads of the ship, go through Claude Code to its model provider. Known keys and login sessions are withheld; other data it reads is sent.",
-                        _ => "Your questions and selected ship data go through the selected CLI to its model provider. Known keys and login sessions are withheld; other selected data is sent.",
+                        Provider::OpenRouter => "Privacy: your questions and the ship data the assistant reads are sent to OpenRouter and the model's provider. Fields that look like keys, passwords or login cookies are removed first. Everything else is sent as it is, including messages.",
+                        Provider::Claude => "Privacy: your questions and the ship data Claude Code reads are sent to its model provider. Fields that look like keys, passwords or login cookies are removed first. Everything else is sent as it is, including messages.",
+                        _ => "Privacy: your questions and what you have selected are sent to the CLI's model provider. Fields that look like keys, passwords or login cookies are removed first. Everything else is sent as it is, including messages.",
                     },
                     pal.dim,
                 );
@@ -964,8 +987,8 @@ impl App {
                     ui.horizontal(|ui| {
                         if let Offers::Failed(err) = other {
                             let text = format!(
-                                "Could not load the list of models ({err}). One can still be \
-                                 typed above."
+                                "Couldn't load the model list ({err}). You can still type a \
+                                 model name above."
                             );
                             ui.add(
                                 egui::Label::new(RichText::new(text).size(11.5).color(pal.dim))
@@ -973,11 +996,7 @@ impl App {
                             );
                         } else {
                             ui.add(egui::Spinner::new().size(12.0).color(pal.dim));
-                            ui.label(
-                                RichText::new("Loading the list of models…")
-                                    .size(11.5)
-                                    .color(pal.dim),
-                            );
+                            ui.label(RichText::new("Loading models…").size(11.5).color(pal.dim));
                         }
                     });
                 });
@@ -1014,7 +1033,7 @@ impl App {
                 }
                 let mut tail = price(offer);
                 if !offer.tools {
-                    tail = format!("cannot read the ship   {tail}");
+                    tail = format!("can't read your ship   {tail}");
                 }
                 let tail = Self::line(ui, &[(tail.as_str(), pal.dim)], 11.0, 220.0);
                 let mid = row.center().y;

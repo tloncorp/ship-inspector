@@ -229,7 +229,7 @@ while a question is being answered.
 As it comes, it has those three tools and no others: its own tools, skills
 and MCP servers are left out, and it runs in a temporary folder.
 
-*Run it as my own Claude Code*, in the settings, runs it as you would in a
+*Use my Claude Code setup*, in the settings, runs it as you would in a
 terminal, in a folder you choose. It then has that project's `CLAUDE.md`, your
 memory, your skills, your MCP servers and its own tools, along with the ship's.
 It can read the source of the agent whose state you are looking at, use a
