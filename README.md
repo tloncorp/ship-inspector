@@ -70,8 +70,8 @@ preview you can copy.
 
 *An agent's state. Each column is one level of the noun.*
 
-Keys: arrows move through rows and columns, ⌘R reloads (⇧⌘R also refetches the
-type), ⌘F filters the last column, ⌘[ and ⌘] go back and forward, ⌘I toggles
+Keys: arrows move through rows and columns, ⌘R refreshes (⇧⌘R fetches
+everything again, types included), ⌘F filters the last column, ⌘[ and ⌘] go back and forward, ⌘I toggles
 the inspector, ⌘D toggles the documentation, ⌘L toggles the assistant, ⌘,
 opens its settings, ⌘↩ runs a query. On Linux and Windows ⌘ is Ctrl.
 
@@ -82,6 +82,20 @@ without its `~`, a name without its `%`, text without its quotes and a number
 without its dots. `--select` reaches a row of a map the same way, so
 `--select 'Desks|%base|hit|1|q|/sys/hoon/hoon'` works however far into the map
 that file is.
+
+A refresh keeps what is open. The ship is asked about each open column, and a
+row it reports as new or different gets a dot, which stays until the next
+refresh. A note says how many there were. The pulse button in the toolbar keeps
+asking for as long as it is on, and a dot then stays for a few seconds. Between
+one check and the next it waits two seconds, or four times as long as the last
+check took if that is longer.
+
+![Behn's timers, with the rows that have just changed marked](screenshots/watch.png)
+
+*Timers, watched. The dots are on the timers that were set again a moment ago.*
+
+A dot means the row itself reads differently. A change further down than a
+row's preview reaches does not mark it; it shows once that column is open.
 
 ## Documentation panel
 
@@ -233,6 +247,12 @@ program that returns one bounded piece:
 - **Types fetched once.** The type of a root is fetched on first open and kept;
   later requests carry only its hash, and the type is refetched if that changes.
   All type-directed work happens in the client.
+- **Nothing sent twice.** Every answer comes back headed by its hash. A refresh
+  makes the same requests again, one for each open column, each with the hash of
+  what the column holds, and the ship answers with a zero where the hash still
+  stands. Where it does not, the new rows are matched to the old by name, so a
+  column that is open below one of them stays open and is asked about in its
+  turn.
 - **No printing on the ship.** The answer is `jam`med rather than rendered with
   `sell`.
 - **One request in flight.** Requests for columns you have left are dropped
@@ -253,6 +273,12 @@ Costs that remain:
 - Reaching row *n* of a list walks to *n*.
 - A key that is not there costs one walk of the map, as counting it does. So
   does any key of a `mop`, which is kept in an order of its own.
+- A refresh is one request for the root and one for each open column, whether
+  or not anything changed. The ship works each answer out again to hash it, so
+  what is saved is the sending and the redrawing, not the walk. Watching pays
+  that every few seconds.
+- A column loaded over several pages is fetched again as one request the first
+  time it is refreshed, up to 1,200 rows, and checked as one after that.
 - A probe's Hoon is capped at 2,400 characters, which also limits how long a
   custom query can be.
 
@@ -279,7 +305,11 @@ ship-inspector --screenshot out.png --select 'Apps|chat|State' --theme dark
 ```
 
 `--dump` prints the columns and inspector as text, with the cost of the last
-request and the documentation sections the selection maps to. `--screenshot`
+request and the documentation sections the selection maps to. `--query HOON`
+runs a query on the selected app first and `--then 'a|b'` opens rows of its
+result. `--refresh` refreshes before printing and marks the rows that changed,
+so `--select 'Apps|hood' --query '[now=now.bowl our=our.bowl]' --refresh` marks
+`now` and leaves `our` alone. `--screenshot`
 renders the window once it has loaded and exits; under `xvfb-run` it needs no
 display. `--click X,Y` clicks a point of the window before the picture is
 taken, and `--type TEXT` types into the field with the cursor and presses
@@ -300,7 +330,7 @@ order. A picture waits for the answer unless `--impatient` is given.
 | `key.rs` | Reading a key typed into the filter |
 | `ship.rs` | Login, probes, pokes and subscriptions over Eyre |
 | `verb.rs` | The types of verb events |
-| `model.rs` | The tree of nodes, paging, history, the worker thread, where the docs cover each node |
+| `model.rs` | The tree of nodes, paging, refreshing, history, the worker thread, where the docs cover each node |
 | `docs.rs` | Fetching and reading pages of docs.urbit.org |
 | `chat.rs` | The assistant: the conversation, the OpenRouter client, the `look` tool, what is withheld |
 | `settings.rs` | The settings file |
