@@ -279,7 +279,7 @@ Costs that remain:
   that every few seconds.
 - A column loaded over several pages is fetched again as one request the first
   time it is refreshed, up to 1,200 rows, and checked as one after that.
-- A probe's Hoon is capped at 2,400 characters, which also limits how long a
+- A probe's Hoon is capped at 3,000 characters, which also limits how long a
   custom query can be.
 
 ## What the ship needs
@@ -327,6 +327,7 @@ order. A picture waits for the answer unless `--impatient` is given.
 | `noun.rs`, `aura.rs` | Nouns, `jam` and `cue`, atom formatting by aura |
 | `wine.rs` | Types as the ship describes them, and reading a value by its type |
 | `probe.rs` | The Hoon sent to the ship |
+| `probe.hoon` | The arms a probe takes with it: pruning, paging, walking a map, finding a key |
 | `key.rs` | Reading a key typed into the filter |
 | `ship.rs` | Login, probes, pokes and subscriptions over Eyre |
 | `verb.rs` | The types of verb events |

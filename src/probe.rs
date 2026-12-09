@@ -7,16 +7,19 @@
 //! interest as a vase, cuts a bounded slice out of the raw noun, and returns the
 //! jam of that slice as a short list of hex atoms.
 //!
-//! The source is parsed on the ship for every request and parse time grows
-//! faster than linearly with length, so a probe carries only the helper arms it
-//! uses and stays well under [`MAX_SOURCE`].
+//! The Hoon that does the cutting is in `probe.hoon`, written to be read. A
+//! probe is one call into it. The source is parsed on the ship for every
+//! request, and the longer it is the longer that takes, so a probe carries
+//! only the arms its call needs, without their comments and layout, and stays
+//! well under [`MAX_SOURCE`].
 
 use crate::aura;
 use crate::key::Key;
 use crate::wine::Axis;
+use std::sync::OnceLock;
 
 /// Longest probe we will send. A 64 KB query has been seen to crash vere.
-pub const MAX_SOURCE: usize = 2_400;
+pub const MAX_SOURCE: usize = 3_000;
 
 /// One step from a value to something inside it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -80,150 +83,169 @@ pub enum Op {
     Whole,
 }
 
-// Unsafe casts: the noun is known to have the shape, and a clam would walk it.
-const LI: &str = "++  li  |=(n=* !<((list) [-:!>(*(list)) n]))";
-const SE: &str = "++  se  |=(n=* !<((set) [-:!>(*(set)) n]))";
+/// The helper arms, as they are written.
+const HELPERS: &str = include_str!("probe.hoon");
 
-// Prune: atoms up to 64 bytes pass through, larger ones become
-// [0 size first-64-bytes], cells become [1 head tail] until the cell budget
-// runs out, and what is left becomes [2 0].
-const PR: &str = "++  pr  |=  [n=* b=@]  ^-  [p=* b=@]  \
-?@  n  [?:((lte (met 3 n) 64) n [0 (met 3 n) (end [3 64] n)]) b]  \
-?:  =(0 b)  [[2 0] 0]  \
-=/  h  $(n -.n, b (dec b))  \
-=/  t  $(n +.n, b b.h)  \
-[[1 p.h p.t] b.t]";
-
-// Walk a treap in order (or reverse), starting after the node at axis `c`
-// (0 for the beginning), for at most `m` nodes. Emits [axis node] newest
-// first. Only the spine down to the cursor and the emitted nodes are touched.
-const WK: &str = "++  wk  |=  [n=* c=@ m=@ d=?]  =|  o=(list [@ *])  =/  a=@  1  \
-|-  ^-  [o=(list [@ *]) m=@]  \
-?:  |(=(0 m) ?=(@ n))  [o m]  \
-=/  [f=* s=* fa=@ sa=@]  ?:(d [+>.n +<.n 7 6] [+<.n +>.n 6 7])  \
-?:  =(1 c)  $(n s, a (peg a sa), c 0)  \
-=/  x  ?:(=(0 c) 0 (mas c))  \
-?:  &(!=(0 c) !=((cap x) ?:(d 3 2)))  $(n s, a (peg a sa), c (mas x))  \
-=/  r  $(n f, a (peg a fa), c ?:(=(0 c) 0 (mas x)))  \
-?:  =(0 m.r)  r  \
-$(n s, a (peg a sa), c 0, o [[a -.n] o.r], m (dec m.r))";
-
-// The atom a literal's text stands for. The text is parsed, never evaluated.
-const RD: &str = "++  rd  |=(t=@ =+(c=(slay t) ?>(?=([~ %$ *] c) q.p.u.c)))";
-
-// The axis of the node of a treap that holds key `k`, or 0. `p` says the nodes
-// are pairs with the key at the head. `fd` goes down the way a map or a set is
-// ordered, which touches one node per level. `sc` looks at every node, for a
-// tree kept in another order, as a mop is.
-const FD: &str = "++  fd  |=  [n=* k=* p=?]  =/  a=@  1  \
-|-  ^-  @  \
-?@  n  0  \
-=/  i  ?:(p -<.n -.n)  \
-?:  =(k i)  a  \
-?:  (gor k i)  $(n +<.n, a (peg a 6))  \
-$(n +>.n, a (peg a 7))";
-const SC: &str = "++  sc  |=  [n=* k=* p=? a=@]  ^-  @  \
-?@  n  0  \
-?:  =(k ?:(p -<.n -.n))  a  \
-=/  l  $(n +<.n, a (peg a 6))  \
-?.  =(0 l)  l  \
-$(n +>.n, a (peg a 7))";
-
-#[derive(Default)]
-struct Arms {
-    li: bool,
-    se: bool,
-    pr: bool,
-    wk: bool,
-    rd: bool,
-    fd: bool,
+/// One arm of the helper core, as it is sent.
+struct Arm {
+    name: &'static str,
+    hoon: String,
+    /// The other arms it calls.
+    needs: Vec<&'static str>,
 }
 
-/// A node's value `i` at axis `a`, cut down to a row.
-fn row(pair: &Option<(u32, u32)>, budget: u32) -> String {
+/// Hoon as it is sent: without its comments, and with each break between
+/// runes down to the two spaces Hoon needs there. Nothing is renamed or
+/// reordered. Not for Hoon with text in it, which could hold either.
+fn compact(hoon: &str) -> String {
+    let mut out = String::with_capacity(hoon.len());
+    let mut gap = 0;
+    let bare = hoon
+        .lines()
+        .map(|line| line.split("::").next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for ch in bare.trim().chars() {
+        if ch.is_whitespace() {
+            gap += if ch == '\n' { 2 } else { 1 };
+            continue;
+        }
+        match gap {
+            0 => {}
+            1 => out.push(' '),
+            _ => out.push_str("  "),
+        }
+        gap = 0;
+        out.push(ch);
+    }
+    out
+}
+
+/// The names in a piece of Hoon: runs of letters, digits and hyphens.
+fn names(hoon: &str) -> impl Iterator<Item = &str> {
+    hoon.split(|ch: char| !(ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-'))
+        .filter(|name| !name.is_empty())
+}
+
+fn arms() -> &'static [Arm] {
+    static ARMS: OnceLock<Vec<Arm>> = OnceLock::new();
+    ARMS.get_or_init(|| {
+        // An arm runs from its `++` to the next one, or to the end of the core.
+        let mut texts: Vec<(&'static str, String)> = Vec::new();
+        for line in HELPERS.lines() {
+            if let Some(rest) = line.strip_prefix("++  ") {
+                texts.push((rest.trim(), String::new()));
+            } else if line == "--" {
+                break;
+            }
+            if let Some((_, text)) = texts.last_mut() {
+                text.push_str(line);
+                text.push('\n');
+            }
+        }
+        let all: Vec<&'static str> = texts.iter().map(|(name, _)| *name).collect();
+        texts
+            .into_iter()
+            .map(|(name, text)| {
+                let hoon = compact(&text);
+                let needs = all
+                    .iter()
+                    .copied()
+                    .filter(|other| *other != name && names(&hoon).any(|word| word == *other))
+                    .collect();
+                Arm { name, hoon, needs }
+            })
+            .collect()
+    })
+}
+
+/// The arms that `call` needs, in the order they are written.
+fn needed(call: &str) -> Vec<&'static Arm> {
+    let arms = arms();
+    let mut wanted: Vec<&str> = Vec::new();
+    let mut queue: Vec<&str> = names(call).collect();
+    while let Some(word) = queue.pop() {
+        if wanted.contains(&word) {
+            continue;
+        }
+        if let Some(arm) = arms.iter().find(|arm| arm.name == word) {
+            wanted.push(arm.name);
+            queue.extend(arm.needs.iter().copied());
+        }
+    }
+    arms.iter()
+        .filter(|arm| wanted.contains(&arm.name))
+        .collect()
+}
+
+/// The budgets a row is cut to: one for the node, or one each for a pair.
+fn budgets(pair: &Option<(u32, u32)>, budget: u32) -> String {
     match pair {
-        Some((key, value)) => format!(
-            "[a ?@(i [i 0] [p:(pr -.i {}) p:(pr +.i {})])]",
-            ud(*key as u64),
-            ud(*value as u64)
-        ),
-        None => format!("[a p:(pr i {})]", ud(budget as u64)),
+        Some((key, value)) => format!("[{} {}]", ud(*key as u64), ud(*value as u64)),
+        None => ud(budget as u64),
+    }
+}
+
+/// The arm to count something with, as the unit `fields` and `tree-page`
+/// take. An arm is sent only with a probe that names it, and the ship takes
+/// a while to compile these two.
+fn counter(count: Count) -> &'static str {
+    match count {
+        Count::None => "~",
+        Count::List => "`list-length",
+        Count::Tree => "`tree-size",
+    }
+}
+
+fn flag(yes: bool) -> &'static str {
+    if yes {
+        "&"
+    } else {
+        "|"
     }
 }
 
 /// The Hoon for `op` applied at `steps` inside the value of `expr`.
 ///
-/// `expr` is evaluated in dbug's own subject, where `-` is the app's state.
+/// `expr` is evaluated in dbug's own subject, where `-` is the app's state,
+/// and bound as a vase called `target`. The rest is one call into the helper
+/// core of `probe.hoon`, which says what each answer is.
 ///
 /// Every answer but a whole value or a run of bytes comes back headed by its
 /// mug. Given as `known` the next time, the ship works the same answer out
 /// again and sends 0 in its place if the mug has not changed.
 pub fn source(expr: &str, steps: &[Step], op: &Op, known: Option<u64>) -> Result<String, String> {
-    let mut arms = Arms::default();
-    let at = locate(steps, &mut arms);
-    let tagged = |answer: String| match known {
-        Some(mug) => format!("=+(v={answer} =+(m=(mug v) ?:(=(m {}) 0 [m v])))", ud(mug)),
-        None => format!("=+(v={answer} [(mug v) v])"),
-    };
-    let body = match op {
-        Op::Root { budget } => {
-            arms.pr = true;
-            // The mug leaves the cape out, so it is the one `Reroot` gives.
-            format!(
-                "=+(v=[(mug p.zv) p:(pr {at} {})] [(mug v) -.v ~(dole us p.zv) +.v])",
-                ud(*budget as u64)
-            )
-        }
-        Op::Reroot { budget } => {
-            arms.pr = true;
-            tagged(format!("[(mug p.zv) p:(pr {at} {})]", ud(*budget as u64)))
-        }
+    let at = locate(steps);
+    // A root is asked for whole, with its type.
+    debug_assert!(steps.is_empty() || !matches!(op, Op::Root { .. } | Op::Reroot { .. }));
+    let tag = |answer: String| format!("(tag {} {answer})", ud(known.unwrap_or(0)));
+    let call = match op {
+        Op::Root { budget } => format!("(typed-root target {})", ud(*budget as u64)),
+        Op::Reroot { budget } => tag(format!("(root target {})", ud(*budget as u64))),
         Op::Fields(asks) => {
-            arms.pr = true;
-            let mut list = String::new();
-            for ask in asks {
-                let count = match ask.count {
-                    Count::None => 0,
-                    Count::List => {
-                        arms.li = true;
-                        1
-                    }
-                    Count::Tree => {
-                        arms.se = true;
-                        2
-                    }
-                };
-                if !list.is_empty() {
-                    list.push(' ');
-                }
-                list.push_str(&format!(
-                    "[{count} {} {}]",
-                    aura::ud(&ask.axis.atom()),
-                    ud(ask.budget as u64)
-                ));
-            }
-            // Arms that no field asks for must not be named: they are not in the core.
-            let lent = if arms.li { "(lent (li m))" } else { "0" };
-            let wyt = if arms.se { "~(wyt in (se m))" } else { "0" };
-            tagged(format!(
-                "=+(n={at} (turn `(list [@ @ @])`~[{list}] |=([o=@ a=@ b=@] \
-                 =+(m=.*(n [0 a]) [p:(pr m b) ?:(=(0 o) 0 ?:(=(1 o) {lent} {wyt}))]))))"
-            ))
+            let asks: Vec<String> = asks
+                .iter()
+                .map(|ask| {
+                    format!(
+                        "[{} {} {}]",
+                        aura::ud(&ask.axis.atom()),
+                        ud(ask.budget as u64),
+                        counter(ask.count)
+                    )
+                })
+                .collect();
+            tag(format!("(fields {at} ~[{}])", asks.join(" ")))
         }
         Op::List {
             offset,
             limit,
             budget,
-        } => {
-            arms.pr = true;
-            arms.li = true;
-            tagged(format!(
-                "=+(l=(li {at}) [(lent l) (turn (scag {} (slag {} l)) |=(i=* p:(pr i {})))])",
-                ud(*limit as u64),
-                ud(*offset),
-                ud(*budget as u64)
-            ))
-        }
+        } => tag(format!(
+            "(list-page {at} {} {} {})",
+            ud(*offset),
+            ud(*limit as u64),
+            ud(*budget as u64)
+        )),
         Op::Tree {
             cursor,
             limit,
@@ -232,68 +254,43 @@ pub fn source(expr: &str, steps: &[Step], op: &Op, known: Option<u64>) -> Result
             budget,
             count,
         } => {
-            arms.pr = true;
-            arms.wk = true;
             let cursor = match cursor {
                 Some(axis) => aura::ud(&axis.atom()),
                 None => "0".into(),
             };
-            let row = row(pair, *budget);
-            let size = if *count {
-                arms.se = true;
-                "~(wyt in (se n))"
-            } else {
-                "0"
-            };
-            tagged(format!(
-                "=+(n={at} [{size} (turn o:(wk n {cursor} {} {}) |=([a=@ i=*] {row}))])",
+            tag(format!(
+                "(tree-page {at} {cursor} {} {} {} {})",
                 ud(*limit as u64),
-                if *descending { "&" } else { "|" }
+                flag(*descending),
+                budgets(pair, *budget),
+                counter(if *count { Count::Tree } else { Count::None })
             ))
         }
-        Op::Find { key, pair, budget } => {
-            arms.pr = true;
-            arms.fd = true;
-            arms.rd = key.has_literals();
-            let paired = if pair.is_some() { "&" } else { "|" };
-            // A literal the ship cannot read crashes `rd`, and `mule` catches it.
-            tagged(format!(
-                "=+(n={at} =+(k=(mule |.({})) ?:(?=(%| -.k) 1 \
-                 =+(a=(fd n p.k {paired}) =+(a=?:(=(0 a) (sc n p.k {paired} 1) a) \
-                 ?:(=(0 a) 0 =+(i=.*(n [0 (peg a 2)]) {})))))))",
-                key.hoon("rd"),
-                row(pair, *budget)
-            ))
-        }
+        // The key is made inside a trap, where a literal the ship cannot
+        // read does not take the request down with it.
+        Op::Find { key, pair, budget } => tag(format!(
+            "(lookup {at} |.({}) {})",
+            key.hoon("literal"),
+            budgets(pair, *budget)
+        )),
         Op::Bytes { offset, len } => {
             format!("(cut 3 [{} {}] ;;(@ {at}))", ud(*offset), ud(*len as u64))
         }
         Op::Whole => at,
     };
 
-    let mut out = String::with_capacity(expr.len() + body.len() + 1_200);
-    out.push_str("=>  :-  +  ^=  zv  !>\n");
+    let helpers = needed(&call);
+    let mut out = String::with_capacity(expr.len() + call.len() + 2_400);
+    out.push_str("=>  :-  +  ^=  target  !>\n");
     out.push_str(expr.trim());
     // A newline, so a trailing comment in a hand-written expression ends here.
     out.push('\n');
-    let chosen: Vec<&str> = [
-        (arms.li, LI),
-        (arms.se, SE),
-        (arms.pr, PR),
-        (arms.wk, WK),
-        (arms.rd, RD),
-        (arms.fd, FD),
-        (arms.fd, SC),
-    ]
-    .into_iter()
-    .filter_map(|(used, arm)| used.then_some(arm))
-    .collect();
-    if chosen.is_empty() {
-        out.push_str(&format!("`(list @ux)`(rip 7 (jam {body}))"));
+    if helpers.is_empty() {
+        out.push_str(&format!("`(list @ux)`(rip 7 (jam {call}))"));
     } else {
-        out.push_str(&format!("=<  `(list @ux)`(rip 7 (jam {body}))  |%  "));
-        for arm in chosen {
-            out.push_str(arm);
+        out.push_str(&format!("=<  `(list @ux)`(rip 7 (jam {call}))  |%  "));
+        for arm in helpers {
+            out.push_str(&arm.hoon);
             out.push_str("  ");
         }
         out.push_str("--");
@@ -307,23 +304,22 @@ pub fn source(expr: &str, steps: &[Step], op: &Op, known: Option<u64>) -> Result
     Ok(out)
 }
 
-/// The expression for the value at `steps` inside `q.zv`.
-fn locate(steps: &[Step], arms: &mut Arms) -> String {
+/// The expression for the value at `steps` inside the target.
+fn locate(steps: &[Step]) -> String {
     fn flush(expr: &mut String, pending: &mut Axis) {
         if !pending.is_root() {
             *expr = format!(".*({expr} [0 {}])", aura::ud(&pending.atom()));
             *pending = Axis::default();
         }
     }
-    let mut expr = String::from("q.zv");
+    let mut expr = String::from("q.target");
     let mut pending = Axis::default();
     for step in steps {
         match step {
             Step::Ax(axis) => pending = pending.join(axis),
             Step::Item(index) => {
                 flush(&mut expr, &mut pending);
-                arms.li = true;
-                expr = format!("(snag {} (li {expr}))", ud(*index));
+                expr = format!("(snag {} (as-list {expr}))", ud(*index));
             }
         }
     }
@@ -380,14 +376,127 @@ mod tests {
             Step::Item(1_000),
             Step::Ax(Axis::default().tail()),
         ];
-        let src = source("-", &steps, &Op::Reroot { budget: 8 }, None).unwrap();
+        let op = Op::List {
+            offset: 50,
+            limit: 25,
+            budget: 8,
+        };
+        let src = source("-", &steps, &op, None).unwrap();
         assert!(
-            src.contains("p:(pr .*((snag 1.000 (li .*(q.zv [0 6]))) [0 3]) 8)"),
+            src.contains("(list-page .*((snag 1.000 (as-list .*(q.target [0 6]))) [0 3]) 50 25 8)"),
             "{src}"
         );
-        assert!(src.contains("++  li"));
-        assert!(src.contains("++  pr"));
-        assert!(!src.contains("++  wk"));
+    }
+
+    #[test]
+    fn hoon_is_sent_without_comments_or_layout() {
+        let hoon = "::  +both: two things\n::\n++  both\n  |=  [a=@ b=@]\n  ?:  =(a b)  ::  alike\n    a\n  [a b]\n";
+        assert_eq!(
+            compact(hoon),
+            "++  both  |=  [a=@ b=@]  ?:  =(a b)  a  [a b]"
+        );
+    }
+
+    #[test]
+    fn a_probe_carries_only_the_arms_it_calls() {
+        let carried = |op: &Op| -> Vec<&str> {
+            let src = source("-", &[], op, None).unwrap();
+            arms()
+                .iter()
+                .map(|arm| arm.name)
+                .filter(|name| src.contains(&format!("++  {name}  ")))
+                .collect()
+        };
+        assert!(carried(&Op::Whole).is_empty());
+        assert_eq!(carried(&Op::Reroot { budget: 8 }), ["tag", "prune", "root"]);
+        assert_eq!(
+            carried(&Op::List {
+                offset: 0,
+                limit: 25,
+                budget: 8
+            }),
+            ["tag", "as-list", "prune", "list-page"]
+        );
+        // An arm comes with the arms it calls in turn.
+        let page = |count| Op::Tree {
+            cursor: None,
+            limit: 25,
+            descending: false,
+            pair: Some((8, 8)),
+            budget: 8,
+            count,
+        };
+        assert_eq!(
+            carried(&page(false)),
+            ["tag", "as-tree", "prune", "walk", "row", "tree-page"]
+        );
+        // Counting is asked for by naming the arm that does it.
+        assert_eq!(
+            carried(&page(true)),
+            [
+                "tag",
+                "as-tree",
+                "tree-size",
+                "prune",
+                "walk",
+                "row",
+                "tree-page"
+            ]
+        );
+        let field = |count| {
+            Op::Fields(vec![FieldAsk {
+                axis: Axis::default().head(),
+                budget: 8,
+                count,
+            }])
+        };
+        assert_eq!(carried(&field(Count::None)), ["tag", "prune", "fields"]);
+        assert_eq!(
+            carried(&field(Count::List)),
+            ["tag", "as-list", "list-length", "prune", "fields"]
+        );
+    }
+
+    #[test]
+    fn every_probe_fits() {
+        // The longest of each kind, with room left for a long expression.
+        let key = crate::key::read("[~zod %chat]", crate::key::Hint::None).unwrap();
+        let ops = [
+            Op::Root { budget: 4_000 },
+            Op::Fields(vec![
+                FieldAsk {
+                    axis: Axis::default().head(),
+                    budget: 400,
+                    count: Count::List,
+                },
+                FieldAsk {
+                    axis: Axis::default().tail(),
+                    budget: 400,
+                    count: Count::Tree,
+                },
+            ]),
+            Op::Tree {
+                cursor: Some(Axis::default().tail()),
+                limit: 1_200,
+                descending: true,
+                pair: Some((400, 400)),
+                budget: 400,
+                count: true,
+            },
+            Op::Find {
+                key,
+                pair: Some((400, 400)),
+                budget: 400,
+            },
+        ];
+        for op in &ops {
+            let src = source("-", &[], op, Some(u32::MAX as u64)).unwrap();
+            assert!(
+                src.len() + 1_000 <= MAX_SOURCE,
+                "{} bytes: {src}",
+                src.len()
+            );
+        }
     }
 
     #[test]
@@ -402,28 +511,27 @@ mod tests {
         };
         let src = find("[~zod %chat]");
         assert!(
-            src.contains("(mule |.([(rd 0x646f.7a7e) 0x7461.6863]))"),
+            src.contains("(lookup q.target |.([(literal 0x646f.7a7e) 0x7461.6863]) [8 8])"),
             "{src}"
         );
-        assert!(src.contains("++  rd") && src.contains("++  fd") && src.contains("++  sc"));
-        assert!(!src.contains("++  wk"));
-        assert!(!find("%chat").contains("++  rd"));
+        assert!(src.contains("++  literal") && src.contains("++  find-key"));
+        assert!(src.contains("++  scan-key") && src.contains("++  row"));
+        assert!(!src.contains("++  walk"));
+        assert!(!find("%chat").contains("++  literal"));
     }
 
     #[test]
     fn an_answer_is_headed_by_its_mug() {
         let op = Op::Reroot { budget: 8 };
+        // No mug is 0, so 0 stands for an answer never seen.
         let first = source("-", &[], &op, None).unwrap();
-        assert!(
-            first.contains("=+(v=[(mug p.zv) p:(pr q.zv 8)] [(mug v) v])"),
-            "{first}"
-        );
+        assert!(first.contains("(tag 0 (root target 8))"), "{first}");
         let again = source("-", &[], &op, Some(1_234_567)).unwrap();
-        assert!(again.contains("?:(=(m 1.234.567) 0 [m v])"), "{again}");
+        assert!(again.contains("(tag 1.234.567 (root target 8))"), "{again}");
         // A value read out whole is asked for once, with nothing to compare.
         assert!(!source("-", &[], &Op::Whole, Some(7))
             .unwrap()
-            .contains("(mug v)"));
+            .contains("tag"));
     }
 
     #[test]

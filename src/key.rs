@@ -38,15 +38,6 @@ impl Key {
         Key::Cell(Box::new(head), Box::new(tail))
     }
 
-    /// Whether the ship has to read part of it.
-    pub fn has_literals(&self) -> bool {
-        match self {
-            Key::Atom(_) => false,
-            Key::Literal(_) => true,
-            Key::Cell(head, tail) => head.has_literals() || tail.has_literals(),
-        }
-    }
-
     /// The key as Hoon made of atoms, cells and calls to `read`, an arm that
     /// takes the text of a literal as an atom.
     pub fn hoon(&self, read: &str) -> String {
@@ -250,7 +241,7 @@ mod tests {
     use super::*;
 
     fn hoon(text: &str) -> String {
-        read(text, Hint::None).unwrap().hoon("rd")
+        read(text, Hint::None).unwrap().hoon("literal")
     }
 
     #[test]
@@ -262,7 +253,7 @@ mod tests {
         assert_eq!(hoon("~"), "0x0");
         assert_eq!(hoon("%.n"), "0x1");
         // ~zod, as text for the ship to read.
-        assert_eq!(hoon("~zod"), "(rd 0x646f.7a7e)");
+        assert_eq!(hoon("~zod"), "(literal 0x646f.7a7e)");
         assert_eq!(
             read("1234567", Hint::None),
             Ok(Key::Literal("1.234.567".into()))
@@ -274,7 +265,10 @@ mod tests {
 
     #[test]
     fn shapes() {
-        assert_eq!(hoon("[p=~zod q=%chat]"), "[(rd 0x646f.7a7e) 0x7461.6863]");
+        assert_eq!(
+            hoon("[p=~zod q=%chat]"),
+            "[(literal 0x646f.7a7e) 0x7461.6863]"
+        );
         assert_eq!(hoon("[%a [%b %c] %d]"), "[0x61 [[0x62 0x63] 0x64]]");
         assert_eq!(hoon("/sys/kelvin"), "[0x73.7973 [0x6e69.766c.656b 0x0]]");
         assert_eq!(hoon("/"), "0x0");
@@ -324,10 +318,11 @@ mod tests {
             let Ok(key) = read(text, Hint::None) else {
                 continue;
             };
-            let hoon = key.hoon("rd");
+            let hoon = key.hoon("literal");
             assert!(
-                hoon.chars()
-                    .all(|c| c.is_ascii_hexdigit() || " []().xrd".contains(c)),
+                hoon.replace("(literal ", "(")
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() || " []().x".contains(c)),
                 "{text} became {hoon}"
             );
         }

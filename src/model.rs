@@ -752,7 +752,7 @@ impl Model {
                         Family::Desks,
                         "=>  +  ^-  (map desk domo:clay)  %-  ~(gas by *(map desk domo:clay))  %+  turn  \
                          ~(tap in .^((set desk) %cd (scot %p our.bowl) %$ (scot %da now.bowl) /))  \
-                         |=  d=desk  [d .^(domo:clay %cv (scot %p our.bowl) d (scot %da now.bowl) /)]"
+                         |=  =desk  [desk .^(domo:clay %cv (scot %p our.bowl) desk (scot %da now.bowl) /)]"
                             .into(),
                     ),
                 )],
@@ -1344,9 +1344,9 @@ impl Model {
                     host: HOST.into(),
                     expr: "=>  +  %-  zing  %+  turn  \
                            ~(tap in .^((set desk) %cd (scot %p our.bowl) %$ (scot %da now.bowl) /))  \
-                           |=  d=desk  %+  turn  \
-                           ~(tap in .^((set [dude:gall ?]) %ge (scot %p our.bowl) d (scot %da now.bowl) /$))  \
-                           |=  [a=dude:gall r=?]  [a d r]"
+                           |=  =desk  %+  turn  \
+                           ~(tap in .^((set [dude:gall ?]) %ge (scot %p our.bowl) desk (scot %da now.bowl) /$))  \
+                           |=  [=dude:gall running=?]  [dude desk running]"
                         .into(),
                     family: Family::Plain,
                     fallback: None,
